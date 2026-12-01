@@ -1,0 +1,11 @@
+export { AudioEngine, type AudioEngineOptions } from './AudioEngine';
+export { AudioClock } from './AudioClock';
+export { AudioBufferCache, AssetLoadError } from './AudioBufferCache';
+export { PlaybackScheduler } from './PlaybackScheduler';
+export { TrackNode } from './TrackNode';
+export { ClipNode } from './ClipNode';
+export * from './effects';
+export * from './export';
+export * from './mixMath';
+export * from './types';
+export { claimPlayback, releasePlayback } from './playbackCoordinator';
