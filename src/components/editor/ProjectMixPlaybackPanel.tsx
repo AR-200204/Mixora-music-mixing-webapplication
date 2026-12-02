@@ -10,7 +10,10 @@ import {
   AlertTriangle,
   AudioWaveform,
   Blend,
+  Grid,
+  Hand,
   Loader2,
+  Magnet,
   Pause,
   Play,
   Plus,
@@ -26,7 +29,9 @@ import {
 } from 'lucide-react';
 import type {
   AudioAssetRecord,
+  BeatGridDivision,
   EffectSpec,
+  ProjectBeatGridSettings,
   ProjectClip,
   ProjectRecord,
   ProjectTrack,
@@ -44,11 +49,22 @@ import {
   canSplitClipAtPlayhead,
   findTrackTransitionPairs,
   getClipSourceBounds,
+  MIN_CLIP_DURATION_SEC,
   MIXORA_ASSET_DRAG_MIME,
   roundTimeSec,
   type ApplyCrossfadeOptions,
   type ClipPropertyPatch,
+  type ClipTempoPatch,
 } from '@/lib/timelineEditing';
+import {
+  computeTapTempo,
+  generateBeatGridLines,
+  getClipPreservePitch,
+  getClipTempoRatio,
+  getProjectBeatGrid,
+  isClipTempoStretched,
+  snapTimeToBeatGrid,
+} from '@/lib/beatGrid';
 import { buildFadeCurveSvgPaths } from '@/lib/fadeCurveSvg';
 import { formatTimecode, pluralize } from '@/lib/format';
 import { cn } from '@/lib/cn';
@@ -78,6 +94,7 @@ interface ProjectMixPlaybackPanelProps {
   onSeek: (positionSec: number) => void;
   onMasterVolumeChange: (volume: number) => void;
   onTrackVolumeChange: (trackId: string, volume: number) => void;
+  onTrackPanChange: (trackId: string, pan: number) => void;
   onTrackMuteToggle: (trackId: string) => void;
   onTrackSoloToggle: (trackId: string) => void;
   onAddTrack: () => void;
@@ -102,6 +119,9 @@ interface ProjectMixPlaybackPanelProps {
     clipId: string,
     patch: ClipPropertyPatch,
   ) => { valid: boolean; error?: string };
+  onUpdateBeatGrid: (patch: Partial<ProjectBeatGridSettings>, historyLabel?: string) => void;
+  onUpdateClipTempo: (clipId: string, patch: ClipTempoPatch, historyLabel?: string) => void;
+  onAlignClipToBeat: (clipId: string) => void;
   onApplyCrossfade: (
     leadingClipId: string,
     trailingClipId: string,
@@ -128,6 +148,7 @@ type ActiveGesture =
       kind: 'trim-right';
       clipId: string;
       initialClientX: number;
+      initialStartSec: number;
       initialDurationSec: number;
       assetDurationSec: number;
     };
@@ -165,6 +186,7 @@ export function ProjectMixPlaybackPanel({
   onSeek,
   onMasterVolumeChange,
   onTrackVolumeChange,
+  onTrackPanChange,
   onTrackMuteToggle,
   onTrackSoloToggle,
   onAddTrack,
@@ -177,6 +199,9 @@ export function ProjectMixPlaybackPanel({
   onSplitSelectedClip,
   onRemoveClip,
   onApplyClipProperties,
+  onUpdateBeatGrid,
+  onUpdateClipTempo,
+  onAlignClipToBeat,
   onApplyCrossfade,
   onUpdateTrackEffects,
   onUpdateMasterEffects,
@@ -189,6 +214,14 @@ export function ProjectMixPlaybackPanel({
   const [fadeOutInput, setFadeOutInput] = useState<string>('0');
   const [dragOverTrackId, setDragOverTrackId] = useState<string | null>(null);
   const [activeGesture, setActiveGesture] = useState<ActiveGesture | null>(null);
+  const tapTimestampsRef = useRef<number[]>([]);
+
+  const beatGrid = useMemo(() => getProjectBeatGrid(project), [project]);
+  const [bpmDraft, setBpmDraft] = useState<string>(String(beatGrid.bpm));
+
+  useEffect(() => {
+    setBpmDraft(String(beatGrid.bpm));
+  }, [beatGrid.bpm]);
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const trackLaneRefs = useRef<Record<string, HTMLDivElement | null>>({});
@@ -226,9 +259,11 @@ export function ProjectMixPlaybackPanel({
     const handleMouseMove = (e: MouseEvent) => {
       const deltaPx = e.clientX - activeGesture.initialClientX;
       const deltaSec = deltaPx / pxPerSec;
+      const bypassSnap = e.altKey;
 
       if (activeGesture.kind === 'move') {
-        const nextStart = roundTimeSec(Math.max(0, activeGesture.initialStartSec + deltaSec));
+        const rawNextStart = Math.max(0, activeGesture.initialStartSec + deltaSec);
+        const nextStart = snapTimeToBeatGrid(rawNextStart, beatGrid, { bypass: bypassSnap });
         // Detect if pointer moved vertically over a different track lane
         let hoveredTrackId: string | undefined;
         for (const [tid, el] of Object.entries(trackLaneRefs.current)) {
@@ -244,10 +279,19 @@ export function ProjectMixPlaybackPanel({
           trackId: hoveredTrackId,
         });
       } else if (activeGesture.kind === 'trim-left') {
-        const nextTimelineStart = roundTimeSec(activeGesture.initialStartSec + deltaSec);
+        const rawTimelineStart = Math.max(0, activeGesture.initialStartSec + deltaSec);
+        const nextTimelineStart = snapTimeToBeatGrid(rawTimelineStart, beatGrid, {
+          bypass: bypassSnap,
+        });
         onTrimClipLeftPreview(activeGesture.clipId, nextTimelineStart);
       } else if (activeGesture.kind === 'trim-right') {
-        const nextDuration = roundTimeSec(activeGesture.initialDurationSec + deltaSec);
+        const rawRightEdge = activeGesture.initialStartSec + activeGesture.initialDurationSec + deltaSec;
+        const snappedRightEdge = snapTimeToBeatGrid(rawRightEdge, beatGrid, {
+          bypass: bypassSnap,
+        });
+        const nextDuration = roundTimeSec(
+          Math.max(MIN_CLIP_DURATION_SEC, snappedRightEdge - activeGesture.initialStartSec),
+        );
         onTrimClipRightPreview(
           activeGesture.clipId,
           nextDuration,
@@ -269,6 +313,7 @@ export function ProjectMixPlaybackPanel({
     };
   }, [
     activeGesture,
+    beatGrid,
     onCommitClipGesture,
     onMoveClipPreview,
     onTrimClipLeftPreview,
@@ -315,6 +360,7 @@ export function ProjectMixPlaybackPanel({
       kind: 'trim-right',
       clipId: clip.id,
       initialClientX: e.clientX,
+      initialStartSec: clip.start,
       initialDurationSec: clip.duration,
       assetDurationSec: assetDur,
     });
@@ -356,7 +402,7 @@ export function ProjectMixPlaybackPanel({
     if (laneEl) {
       const rect = laneEl.getBoundingClientRect();
       const offsetX = Math.max(0, e.clientX - rect.left);
-      dropStartSec = roundTimeSec(offsetX / pxPerSec);
+      dropStartSec = snapTimeToBeatGrid(offsetX / pxPerSec, beatGrid, { bypass: e.altKey });
     }
 
     onAddClipToTrack(trackId, asset, {
@@ -370,7 +416,8 @@ export function ProjectMixPlaybackPanel({
   const handlePlaceSelectedAsset = () => {
     const assetToUse = selectedAsset ?? assets[0] ?? null;
     if (!assetToUse || !activeTargetTrackId) return;
-    const startSec = Math.max(0, Number.parseFloat(startSecInput) || 0);
+    const rawStartSec = Math.max(0, Number.parseFloat(startSecInput) || 0);
+    const startSec = snapTimeToBeatGrid(rawStartSec, beatGrid);
     const fadeInSec = Math.max(0, Number.parseFloat(fadeInInput) || 0);
     const fadeOutSec = Math.max(0, Number.parseFloat(fadeOutInput) || 0);
     onAddClipToTrack(activeTargetTrackId, assetToUse, {
@@ -379,6 +426,30 @@ export function ProjectMixPlaybackPanel({
       fadeInSec,
       fadeOutSec,
     });
+  };
+
+  const handleTapTempo = () => {
+    const now = performance.now();
+    const list = [...tapTimestampsRef.current, now].slice(-8);
+    tapTimestampsRef.current = list;
+    const tapped = computeTapTempo(list);
+    if (tapped !== null) {
+      setBpmDraft(String(tapped));
+      onUpdateBeatGrid({ bpm: tapped }, `Tap Tempo (${tapped} BPM)`);
+    }
+  };
+
+  const handleCommitBpmDraft = () => {
+    const parsed = Number.parseFloat(bpmDraft);
+    if (!Number.isFinite(parsed) || parsed < 40 || parsed > 240) {
+      setBpmDraft(String(beatGrid.bpm));
+      return;
+    }
+    const rounded = Math.round(parsed * 10) / 10;
+    setBpmDraft(String(rounded));
+    if (Math.abs(rounded - beatGrid.bpm) > 1e-4) {
+      onUpdateBeatGrid({ bpm: rounded }, `Set Project BPM to ${rounded}`);
+    }
   };
 
   // Compute ruler major ticks based on current zoom level
@@ -390,6 +461,17 @@ export function ProjectMixPlaybackPanel({
     }
     return ticks;
   }, [timelineSpanSec, pxPerSec]);
+
+  // Compute visual beat grid lines adapted to timeline zoom
+  const beatGridLines = useMemo(() => {
+    if (!beatGrid.showGrid) return [];
+    return generateBeatGridLines({
+      durationSec: timelineSpanSec,
+      bpm: beatGrid.bpm,
+      beatsPerBar: beatGrid.beatsPerBar,
+      pxPerSec,
+    });
+  }, [beatGrid.showGrid, beatGrid.bpm, beatGrid.beatsPerBar, timelineSpanSec, pxPerSec]);
 
   const assetErrorsList = Object.entries(snapshot.assetErrors);
 
@@ -424,6 +506,15 @@ export function ProjectMixPlaybackPanel({
                     {snapshot.state}
                   </Badge>
                 </span>
+                {snapshot.isTempoProcessing && (
+                  <span
+                    data-testid="tempo-processing-indicator"
+                    className="inline-flex items-center gap-1.5 rounded-full bg-cyan-400/15 px-2.5 py-0.5 text-[11px] font-medium text-cyan-200 ring-1 ring-cyan-300/35"
+                  >
+                    <Loader2 className="size-3 animate-spin" aria-hidden />
+                    Matching tempo…
+                  </span>
+                )}
               </div>
               <p className="mt-0.5 text-xs text-fg-subtle">
                 {pluralize(project.tracks.length, 'track')} · {pluralize(clipsList.length, 'clip')} ·{' '}
@@ -645,6 +736,133 @@ export function ProjectMixPlaybackPanel({
           </div>
         )}
 
+        {/* M8.2–M8.3 Studio Beat Grid, Project BPM, Tap Tempo & Snapping Toolbar */}
+        <div
+          data-testid="studio-beat-grid-toolbar"
+          className="flex flex-wrap items-center justify-between gap-3 border-b border-white/5 bg-ink-850/70 px-5 py-2.5"
+        >
+          <div className="flex flex-wrap items-center gap-2.5">
+            <label className="flex items-center gap-1.5 text-xs text-fg-muted">
+              <span className="font-semibold text-violet-200">Project BPM</span>
+              <input
+                type="number"
+                aria-label="Project BPM"
+                data-testid="studio-project-bpm-input"
+                min={40}
+                max={240}
+                step={0.5}
+                value={bpmDraft}
+                onChange={(e) => setBpmDraft(e.target.value)}
+                onBlur={handleCommitBpmDraft}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleCommitBpmDraft();
+                }}
+                className="h-8 w-20 rounded-lg border border-white/10 bg-ink-900/90 px-2.5 font-mono text-xs font-semibold text-cyan-200 outline-none focus:border-cyan-300"
+              />
+            </label>
+
+            <Button
+              size="sm"
+              variant="secondary"
+              data-testid="studio-tap-tempo-button"
+              title="Click repeatedly on the beat to set Project BPM"
+              leftIcon={<Hand className="size-3.5" />}
+              onClick={handleTapTempo}
+            >
+              Tap Tempo
+            </Button>
+
+            <label className="flex items-center gap-1.5 text-xs text-fg-muted">
+              <span>Beats/Bar</span>
+              <select
+                aria-label="Beats per bar"
+                data-testid="studio-beats-per-bar-select"
+                value={beatGrid.beatsPerBar}
+                onChange={(e) =>
+                  onUpdateBeatGrid({ beatsPerBar: Number(e.target.value) })
+                }
+                className="h-8 rounded-lg border border-white/10 bg-ink-900/90 px-2 font-mono text-xs text-fg outline-none focus:border-violet-400"
+              >
+                <option value={3}>3/4</option>
+                <option value={4}>4/4</option>
+                <option value={6}>6/8</option>
+              </select>
+            </label>
+
+            <button
+              type="button"
+              aria-pressed={beatGrid.showGrid}
+              data-testid="studio-show-grid-toggle"
+              onClick={() => onUpdateBeatGrid({ showGrid: !beatGrid.showGrid })}
+              className={cn(
+                'inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium ring-1 transition ring-inset',
+                beatGrid.showGrid
+                  ? 'bg-violet-500/20 text-violet-100 ring-violet-400/50'
+                  : 'bg-ink-900/80 text-fg-muted ring-white/10 hover:text-fg',
+              )}
+            >
+              <Grid className="size-3.5" aria-hidden />
+              <span>Beat Grid</span>
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              aria-pressed={beatGrid.snapEnabled}
+              data-testid="studio-snap-toggle"
+              title="Snap clip moves and trims to the beat grid (hold Alt to temporarily bypass)"
+              onClick={() => onUpdateBeatGrid({ snapEnabled: !beatGrid.snapEnabled })}
+              className={cn(
+                'inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium ring-1 transition ring-inset',
+                beatGrid.snapEnabled
+                  ? 'bg-cyan-400/20 text-cyan-100 ring-cyan-300/55'
+                  : 'bg-ink-900/80 text-fg-muted ring-white/10 hover:text-fg',
+              )}
+            >
+              <Magnet className="size-3.5" aria-hidden />
+              <span>Snap: {beatGrid.snapEnabled ? 'On' : 'Off'}</span>
+            </button>
+
+            <select
+              aria-label="Beat snap division"
+              data-testid="studio-snap-division-select"
+              value={beatGrid.snapDivision}
+              onChange={(e) =>
+                onUpdateBeatGrid({ snapDivision: e.target.value as BeatGridDivision })
+              }
+              className="h-8 rounded-lg border border-white/10 bg-ink-900/90 px-2 text-xs text-fg outline-none focus:border-cyan-300"
+            >
+              <option value="bar">Bar</option>
+              <option value="beat">Beat</option>
+              <option value="half-beat">Half Beat (1/2)</option>
+              <option value="quarter-beat">Quarter Beat (1/4)</option>
+            </select>
+
+            <Button
+              size="sm"
+              variant="secondary"
+              data-testid="studio-align-to-beat-button"
+              disabled={!selectedClip}
+              title={
+                selectedClip
+                  ? 'Align selected clip first beat to nearest beat grid line'
+                  : 'Select a clip to align it to the beat grid'
+              }
+              leftIcon={<Magnet className="size-3.5" />}
+              onClick={() => selectedClip && onAlignClipToBeat(selectedClip.id)}
+            >
+              Align to Beat
+            </Button>
+
+            {beatGrid.snapEnabled && (
+              <span className="hidden text-[10px] text-fg-subtle xl:inline">
+                Hold Alt to bypass snap
+              </span>
+            )}
+          </div>
+        </div>
+
         {/* M5 Crossfade Transition Control Bar */}
         <CrossfadeTransitionBar
           project={project}
@@ -767,7 +985,7 @@ export function ProjectMixPlaybackPanel({
           <div className="border-b border-white/5 bg-ink-850/60 lg:border-r lg:border-b-0">
             <div className="flex h-9 items-center justify-between border-b border-white/5 px-4 text-[10px] font-semibold tracking-wider text-fg-subtle uppercase">
               <span>Tracks</span>
-              <span>Mute / Solo / Vol</span>
+              <span>M / S / Vol / Pan</span>
             </div>
             {project.tracks.map((track, idx) => (
               <TrackControlRow
@@ -776,6 +994,7 @@ export function ProjectMixPlaybackPanel({
                 index={idx}
                 effectiveGain={effectiveGains.get(track.id) ?? 0}
                 onVolumeChange={(v) => onTrackVolumeChange(track.id, v)}
+                onPanChange={(p) => onTrackPanChange(track.id, p)}
                 onMuteToggle={() => onTrackMuteToggle(track.id)}
                 onSoloToggle={() => onTrackSoloToggle(track.id)}
               />
@@ -813,10 +1032,49 @@ export function ProjectMixPlaybackPanel({
                     </span>
                   );
                 })}
+                {beatGrid.showGrid &&
+                  beatGridLines
+                    .filter((l) => l.kind === 'bar')
+                    .map((line) => (
+                      <span
+                        key={`ruler-bar-${line.barNumber}`}
+                        data-testid="timeline-ruler-bar-marker"
+                        className="pointer-events-none absolute bottom-0.5 font-mono text-[9px] font-semibold text-violet-300/80"
+                        style={{ left: `${line.timeSec * pxPerSec + 3}px` }}
+                      >
+                        B{line.barNumber}
+                      </span>
+                    ))}
               </div>
 
               {/* Track Lanes */}
               <div className="relative">
+                {/* M8.2 Visual Beat Grid Overlay (Bar / Beat / Subdivision lines adapted to zoom) */}
+                {beatGrid.showGrid && beatGridLines.length > 0 && (
+                  <div
+                    data-testid="timeline-beat-grid-overlay"
+                    data-bpm={beatGrid.bpm}
+                    data-beats-per-bar={beatGrid.beatsPerBar}
+                    className="pointer-events-none absolute inset-0 z-[5] overflow-hidden"
+                    aria-hidden
+                  >
+                    {beatGridLines.map((line, i) => (
+                      <div
+                        key={`${line.kind}-${i}`}
+                        data-grid-kind={line.kind}
+                        style={{ left: `${line.timeSec * pxPerSec}px` }}
+                        className={cn(
+                          'absolute inset-y-0 w-px',
+                          line.kind === 'bar'
+                            ? 'bg-violet-300/30'
+                            : line.kind === 'beat'
+                              ? 'bg-white/10'
+                              : 'bg-white/[0.04]',
+                        )}
+                      />
+                    ))}
+                  </div>
+                )}
                 {project.tracks.map((track) => {
                   const trackClips = clipsList.filter((c) => c.trackId === track.id);
                   const trackPairs = findTrackTransitionPairs(project, track.id).filter(
@@ -962,6 +1220,9 @@ export function ProjectMixPlaybackPanel({
                             <p className="relative z-20 truncate px-3 font-mono text-[10px] text-white/80">
                               @{clip.start.toFixed(2)}s · {clip.duration.toFixed(2)}s [
                               {bounds.sourceStart.toFixed(2)}s–{bounds.sourceEnd.toFixed(2)}s]
+                              {isClipTempoStretched(clip)
+                                ? ` · ${getClipTempoRatio(clip).toFixed(2)}× ${getClipPreservePitch(clip) ? 'Pitch' : 'Varispeed'}`
+                                : ''}
                               {clip.fadeIn.duration > 0 ? ` · in ${clip.fadeIn.duration.toFixed(2)}s` : ''}
                               {clip.fadeOut.duration > 0 ? ` · out ${clip.fadeOut.duration.toFixed(2)}s` : ''}
                             </p>
@@ -972,7 +1233,7 @@ export function ProjectMixPlaybackPanel({
                                 peaks={asset?.peaks ?? [0.25, 0.6, 0.85, 0.5, 0.75, 0.35]}
                                 assetDurationSec={asset?.durationSec ?? bounds.sourceEnd}
                                 sourceStartSec={clip.offset}
-                                clipDurationSec={clip.duration}
+                                clipDurationSec={Math.max(0.01, bounds.sourceEnd - bounds.sourceStart)}
                                 color={track.color}
                               />
                             </div>
@@ -1095,8 +1356,11 @@ export function ProjectMixPlaybackPanel({
         clip={selectedClip}
         asset={selectedClipAsset}
         tracks={project.tracks}
+        projectBpm={beatGrid.bpm}
         canSplit={canSplit}
         onApplyPatch={onApplyClipProperties}
+        onUpdateClipTempo={onUpdateClipTempo}
+        onAlignClipToBeat={onAlignClipToBeat}
         onSplitClip={onSplitSelectedClip}
         onDeleteClip={onRemoveClip}
       />
@@ -1117,8 +1381,15 @@ interface TrackControlRowProps {
   index: number;
   effectiveGain: number;
   onVolumeChange: (volume: number) => void;
+  onPanChange: (pan: number) => void;
   onMuteToggle: () => void;
   onSoloToggle: () => void;
+}
+
+function formatPanLabel(pan: number): string {
+  if (Math.abs(pan) < 0.03) return 'C';
+  const pct = Math.round(Math.abs(pan) * 100);
+  return pan < 0 ? `L${pct}` : `R${pct}`;
 }
 
 function TrackControlRow({
@@ -1126,13 +1397,14 @@ function TrackControlRow({
   index,
   effectiveGain,
   onVolumeChange,
+  onPanChange,
   onMuteToggle,
   onSoloToggle,
 }: TrackControlRowProps) {
   return (
     <div
       data-testid={`track-control-row-${track.id}`}
-      className="flex h-24 flex-col justify-center gap-2 border-b border-white/5 px-4"
+      className="flex h-24 flex-col justify-center gap-1.5 border-b border-white/5 px-4"
     >
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
@@ -1198,6 +1470,31 @@ function TrackControlRow({
         />
         <span className="w-12 text-right font-mono text-[10px] text-fg-subtle">
           {effectiveGain === 0 ? 'Muted' : formatGainDb(track.volume)}
+        </span>
+      </div>
+
+      <div className="flex items-center gap-2">
+        <span className="w-3.5 shrink-0 text-center font-mono text-[9px] font-semibold text-cyan-300/80">
+          P
+        </span>
+        <input
+          type="range"
+          aria-label={`${track.name} pan`}
+          data-testid={`track-pan-${track.id}`}
+          min={-1}
+          max={1}
+          step={0.05}
+          value={track.pan}
+          onDoubleClick={() => onPanChange(0)}
+          title="Stereo Pan (-100% Left to +100% Right, double-click to center)"
+          onChange={(e) => onPanChange(Number(e.target.value))}
+          className="h-1 flex-1 cursor-pointer accent-cyan-300"
+        />
+        <span
+          data-testid={`track-pan-value-${track.id}`}
+          className="w-12 text-right font-mono text-[10px] text-fg-subtle"
+        >
+          {formatPanLabel(track.pan)}
         </span>
       </div>
     </div>

@@ -29,6 +29,8 @@ export interface EngineSnapshot {
   readonly contextState: AudioContextState | 'uninitialized' | 'interrupted';
   /** Assets that could not be loaded/decoded, keyed by asset id. */
   readonly assetErrors: Readonly<Record<string, string>>;
+  /** True while one or more clips are being pitch-preserving time-stretched in the background. */
+  readonly isTempoProcessing?: boolean;
   /** Monotonic revision counter; increments on every emitted change. */
   readonly revision: number;
 }
@@ -53,12 +55,16 @@ export interface SchedulerTimer {
 export interface ClipPlaybackPlan {
   /** Seconds into the clip (relative to clip start) where playback begins. */
   localStart: number;
-  /** Seconds into the source buffer where playback begins (`clip.offset + localStart`). */
+  /** Seconds into the playback buffer (original or stretched) where playback begins. */
   sourceOffset: number;
-  /** Seconds of audio to play from `sourceOffset`. */
+  /** Timeline duration (seconds) this voice will be audible from `localStart`. */
   playDuration: number;
-  /** Effective clip length after clamping to the decoded buffer length. */
+  /** Effective clip length (timeline seconds) after clamping to the decoded buffer length. */
   effectiveDuration: number;
+  /** Playback rate applied to AudioBufferSourceNode (`1` for normal/WSOLA, `tempoRatio` for Varispeed). */
+  playbackRate?: number;
+  /** Duration in buffer seconds passed to `source.start(when, offset, duration)`. */
+  bufferDurationToRead?: number;
 }
 
 export interface EngineDebugInfo {

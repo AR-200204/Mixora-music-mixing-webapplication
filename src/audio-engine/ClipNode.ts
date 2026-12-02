@@ -41,6 +41,10 @@ export class ClipNode {
 
     this.source = ctx.createBufferSource();
     this.source.buffer = buffer;
+    const playbackRate = plan.playbackRate ?? 1;
+    if (this.source.playbackRate && Math.abs(playbackRate - 1) > 1e-4) {
+      this.source.playbackRate.value = playbackRate;
+    }
     this.gainNode = ctx.createGain();
     this.source.connect(this.gainNode);
     this.gainNode.connect(destination);
@@ -52,7 +56,7 @@ export class ClipNode {
       this.dispose();
       this.onEnded(this, this.naturallyEnded);
     };
-    this.source.start(when, plan.sourceOffset, plan.playDuration);
+    this.source.start(when, plan.sourceOffset, plan.bufferDurationToRead ?? plan.playDuration);
   }
 
   get isStopped(): boolean {

@@ -9,6 +9,8 @@
  *   and stream playback from a single active `Blob` Object URL.
  */
 
+import { detectBpmFromAudioBuffer } from '@/audio/bpmDetector';
+
 export const DEFAULT_PEAK_COUNT = 600;
 
 export interface DecodedAudioMetadata {
@@ -16,6 +18,9 @@ export interface DecodedAudioMetadata {
   sampleRate: number;
   channels: number;
   peaks: number[];
+  detectedBpm?: number | null;
+  bpmConfidence?: number;
+  firstBeatOffsetSec?: number;
 }
 
 export interface ChannelBufferLike {
@@ -119,12 +124,16 @@ export async function decodeAudioMetadataAndPeaks(
     }
 
     const peaks = computePeaksFromAudioBuffer(decoded, bucketCount);
+    const bpmResult = detectBpmFromAudioBuffer(decoded);
 
     return {
       durationSec: decoded.duration,
       sampleRate: decoded.sampleRate,
       channels: decoded.numberOfChannels,
       peaks,
+      detectedBpm: bpmResult.detectedBpm,
+      bpmConfidence: bpmResult.confidence,
+      firstBeatOffsetSec: bpmResult.firstBeatOffsetSec,
     };
   } catch (err) {
     const detail = err instanceof Error && err.message ? err.message : 'Unable to decode audio stream.';

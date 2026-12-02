@@ -9,6 +9,7 @@ import {
   validateAudioFileCandidate,
   verifyAudioHeaderBytes,
 } from '@/audio/validation';
+import { clampBpm, validateManualBpm } from '@/audio/bpmDetector';
 import { decodeAudioMetadataAndPeaks, type DecodedAudioMetadata } from '@/audio/decoder';
 import type { AudioAssetRecord } from '@/types/project';
 
@@ -181,6 +182,10 @@ export class AudioAssetService {
       createdAt: now,
       fingerprint,
       peaks: decoded.peaks,
+      detectedBpm: decoded.detectedBpm ?? null,
+      bpmConfidence: decoded.bpmConfidence ?? 0,
+      manualBpm: null,
+      firstBeatOffsetSec: decoded.firstBeatOffsetSec ?? 0,
       blob,
     };
 
@@ -236,6 +241,72 @@ export class AudioAssetService {
     }
 
     return results;
+  }
+
+  /**
+   * Persists a manual BPM correction (or clears it when `manualBpm === null`)
+   * and optional first-beat offset for an audio asset in IndexedDB.
+   * Never modifies the original stored audio `Blob`.
+   */
+  async updateAssetBpm(
+    projectId: string,
+    assetId: string,
+    manualBpm: number | null,
+    options?: { firstBeatOffsetSec?: number; now?: number },
+  ): Promise<AudioAssetRecord> {
+    assertStorageReady();
+    if (isSampleProjectId(projectId)) {
+      throw new MixoraDatabaseError(
+        'SAMPLE_PROTECTED',
+        'Sample projects are read-only previews.',
+      );
+    }
+
+    let normalizedManualBpm: number | null = null;
+    if (manualBpm !== null) {
+      const validationErr = validateManualBpm(manualBpm);
+      if (validationErr) {
+        throw new MixoraDatabaseError('VALIDATION_ERROR', validationErr);
+      }
+      normalizedManualBpm = clampBpm(manualBpm);
+    }
+
+    const now = options?.now ?? Date.now();
+    try {
+      return await this.database.transaction('rw', this.database.audioAssets, this.database.projects, async () => {
+        const existingAsset = await this.database.audioAssets.get(assetId);
+        if (!existingAsset || existingAsset.projectId !== projectId) {
+          throw new MixoraDatabaseError('NOT_FOUND', 'Audio file not found in local storage.');
+        }
+
+        const nextFirstBeat =
+          options?.firstBeatOffsetSec !== undefined &&
+          Number.isFinite(options.firstBeatOffsetSec) &&
+          options.firstBeatOffsetSec >= 0
+            ? Math.round(options.firstBeatOffsetSec * 1000) / 1000
+            : (existingAsset.firstBeatOffsetSec ?? 0);
+
+        const updatedAsset: AudioAssetRecord = {
+          ...existingAsset,
+          manualBpm: normalizedManualBpm,
+          firstBeatOffsetSec: nextFirstBeat,
+        };
+        await this.database.audioAssets.put(updatedAsset);
+
+        const project = await this.database.projects.get(projectId);
+        if (project) {
+          const normalized = normalizeProjectRecord(project);
+          await this.database.projects.put({
+            ...normalized,
+            updatedAt: Math.max(now, normalized.updatedAt + 1),
+          });
+        }
+
+        return updatedAsset;
+      });
+    } catch (err) {
+      throw toDatabaseError(err, 'Failed to save BPM update to local storage.');
+    }
   }
 
   /**

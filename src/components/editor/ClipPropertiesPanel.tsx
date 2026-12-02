@@ -1,7 +1,10 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   Check,
+  Gauge,
+  Magnet,
   Scissors,
   Sliders,
   Trash2,
@@ -16,9 +19,18 @@ import { Button } from '@/components/common/Button';
 import { Badge } from '@/components/common/Badge';
 import { formatGainDb } from '@/audio-engine/mixMath';
 import { formatTimecode } from '@/lib/format';
+import { formatBpm, getEffectiveAssetBpm } from '@/audio/bpmDetector';
+import {
+  assessBpmCompatibility,
+  getClipPreservePitch,
+  getClipTempoRatio,
+  MAX_TEMPO_RATIO,
+  MIN_TEMPO_RATIO,
+} from '@/lib/beatGrid';
 import {
   getClipSourceBounds,
   type ClipPropertyPatch,
+  type ClipTempoPatch,
   validateAndUpdateClipProperties,
 } from '@/lib/timelineEditing';
 
@@ -26,8 +38,11 @@ interface ClipPropertiesPanelProps {
   clip: ProjectClip | null;
   asset: AudioAssetRecord | undefined;
   tracks: ProjectTrack[];
+  projectBpm: number;
   canSplit: boolean;
   onApplyPatch: (clipId: string, patch: ClipPropertyPatch) => { valid: boolean; error?: string };
+  onUpdateClipTempo: (clipId: string, patch: ClipTempoPatch, historyLabel?: string) => void;
+  onAlignClipToBeat: (clipId: string) => void;
   onSplitClip: () => void;
   onDeleteClip: (clipId: string) => void;
 }
@@ -56,8 +71,11 @@ export function ClipPropertiesPanel({
   clip,
   asset,
   tracks,
+  projectBpm,
   canSplit,
   onApplyPatch,
+  onUpdateClipTempo,
+  onAlignClipToBeat,
   onSplitClip,
   onDeleteClip,
 }: ClipPropertiesPanelProps) {
@@ -132,13 +150,18 @@ export function ClipPropertiesPanel({
   }
 
   const assetDuration = asset?.durationSec ?? clip.offset + clip.duration;
+  const clipRatio = getClipTempoRatio(clip);
+  const clipPreservePitch = getClipPreservePitch(clip);
+  const clipSynced = Boolean(clip.syncToProjectBpm);
+  const assetBpm = asset ? getEffectiveAssetBpm(asset) : null;
+  const bpmCompat = assessBpmCompatibility(assetBpm, projectBpm);
   const parsedSourceStart = Number.parseFloat(sourceStart);
   const parsedSourceEnd = Number.parseFloat(sourceEnd);
   const previewDuration =
     Number.isFinite(parsedSourceStart) &&
     Number.isFinite(parsedSourceEnd) &&
     parsedSourceEnd > parsedSourceStart
-      ? Math.round((parsedSourceEnd - parsedSourceStart) * 1000) / 1000
+      ? Math.round(((parsedSourceEnd - parsedSourceStart) / clipRatio) * 1000) / 1000
       : clip.duration;
 
   const handleSubmit = (e: FormEvent) => {
@@ -198,6 +221,16 @@ export function ClipPropertiesPanel({
         </div>
 
         <div className="flex items-center gap-2">
+          <Button
+            size="sm"
+            variant="secondary"
+            data-testid="clip-prop-align-beat"
+            title="Align this clip's first detected beat to the nearest beat-grid line"
+            leftIcon={<Magnet className="size-3.5" />}
+            onClick={() => onAlignClipToBeat(clip.id)}
+          >
+            Align to Beat
+          </Button>
           <Button
             size="sm"
             variant="secondary"
@@ -386,6 +419,156 @@ export function ClipPropertiesPanel({
               </select>
             </label>
           </div>
+        </div>
+
+        {/* M8.4–M8.5 Per-Clip Tempo & Pitch-Preserving Beat Matching Controls */}
+        <div
+          data-testid="clip-tempo-controls"
+          className="mt-4 rounded-xl border border-violet-400/20 bg-violet-500/[0.06] p-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <Gauge className="size-4 text-cyan-300" aria-hidden />
+              <span className="text-xs font-semibold text-fg">
+                Tempo &amp; Beat Matching
+              </span>
+              <span
+                data-testid="clip-prop-bpm-info"
+                className="font-mono text-[11px] text-fg-muted"
+              >
+                Song BPM: {assetBpm ? formatBpm(assetBpm) : 'Unknown'}
+                {typeof asset?.firstBeatOffsetSec === 'number'
+                  ? ` · 1st beat ${asset.firstBeatOffsetSec.toFixed(2)}s`
+                  : ''}
+              </span>
+              {assetBpm !== null && (
+                <Badge
+                  tone={
+                    bpmCompat.status === 'exact'
+                      ? 'cyan'
+                      : bpmCompat.status === 'good'
+                        ? 'violet'
+                        : 'amber'
+                  }
+                  data-testid="clip-prop-bpm-compat-badge"
+                >
+                  {bpmCompat.label}
+                </Badge>
+              )}
+            </div>
+
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-fg">
+              <input
+                type="checkbox"
+                data-testid="clip-prop-sync-bpm-toggle"
+                disabled={assetBpm === null}
+                checked={clipSynced}
+                onChange={(e) =>
+                  onUpdateClipTempo(
+                    clip.id,
+                    { syncToProjectBpm: e.target.checked },
+                    e.target.checked
+                      ? `Sync "${clip.name}" to ${projectBpm} BPM`
+                      : `Unsync "${clip.name}" tempo`,
+                  )
+                }
+                className="size-4 cursor-pointer accent-cyan-300 disabled:cursor-not-allowed"
+              />
+              <span>Sync to Project BPM ({projectBpm} BPM)</span>
+            </label>
+          </div>
+
+          <div className="mt-3 grid gap-4 sm:grid-cols-2">
+            <div>
+              <div className="flex items-center justify-between text-xs">
+                <label htmlFor="clip-tempo-ratio-slider" className="font-medium text-fg-muted">
+                  Tempo Ratio ({MIN_TEMPO_RATIO}× – {MAX_TEMPO_RATIO}×)
+                </label>
+                <span
+                  data-testid="clip-prop-tempo-ratio-value"
+                  className="font-mono text-xs font-semibold text-cyan-200"
+                >
+                  {clipRatio.toFixed(2)}×
+                  {assetBpm ? ` (${(assetBpm * clipRatio).toFixed(1)} BPM)` : ''}
+                </span>
+              </div>
+              <div className="mt-1.5 flex items-center gap-2">
+                <input
+                  id="clip-tempo-ratio-slider"
+                  type="range"
+                  aria-label="Clip tempo ratio"
+                  data-testid="clip-prop-tempo-ratio-slider"
+                  min={MIN_TEMPO_RATIO}
+                  max={MAX_TEMPO_RATIO}
+                  step={0.01}
+                  value={clipRatio}
+                  onChange={(e) =>
+                    onUpdateClipTempo(
+                      clip.id,
+                      {
+                        tempoRatio: Number(e.target.value),
+                        syncToProjectBpm: false,
+                      },
+                      `Adjust tempo ratio of "${clip.name}"`,
+                    )
+                  }
+                  className="h-1.5 flex-1 cursor-pointer accent-cyan-300"
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  data-testid="clip-prop-tempo-reset"
+                  disabled={Math.abs(clipRatio - 1) < 1e-4 && !clipSynced}
+                  onClick={() =>
+                    onUpdateClipTempo(
+                      clip.id,
+                      { tempoRatio: 1, syncToProjectBpm: false },
+                      `Reset tempo of "${clip.name}" to 1.00×`,
+                    )
+                  }
+                >
+                  1.0×
+                </Button>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-fg-muted">
+                Time-Stretch Mode
+                <select
+                  aria-label="Clip pitch preservation mode"
+                  data-testid="clip-prop-pitch-mode"
+                  value={clipPreservePitch ? 'wsola' : 'varispeed'}
+                  onChange={(e) =>
+                    onUpdateClipTempo(
+                      clip.id,
+                      { preservePitch: e.target.value === 'wsola' },
+                      `Switch "${clip.name}" to ${e.target.value === 'wsola' ? 'Preserve Pitch (WSOLA)' : 'Varispeed'}`,
+                    )
+                  }
+                  className="mt-1.5 h-8 w-full rounded-lg border border-white/10 bg-ink-900/90 px-2.5 text-xs text-fg outline-none focus:border-cyan-300"
+                >
+                  <option value="wsola">Preserve Pitch (WSOLA — Recommended)</option>
+                  <option value="varispeed">Classic Varispeed (Pitch follows tempo)</option>
+                </select>
+              </label>
+            </div>
+          </div>
+
+          {assetBpm !== null && !bpmCompat.withinSafeRange && (
+            <div
+              role="status"
+              data-testid="clip-tempo-warning"
+              className="mt-3 flex items-center gap-2 rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200"
+            >
+              <AlertTriangle className="size-3.5 shrink-0 text-amber-300" aria-hidden />
+              <span>
+                Large BPM difference ({bpmCompat.percentDiff}%): tempo matching is safely clamped to{' '}
+                {MIN_TEMPO_RATIO}×–{MAX_TEMPO_RATIO}× to preserve audio quality.
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Dedicated Fade-In & Fade-Out Duration Controls (Sliders + Numeric Inputs) */}

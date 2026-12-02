@@ -1,4 +1,6 @@
 import type { ProjectClip } from '@/types/project';
+import { getClipPreservePitch, getClipTempoRatio, isClipTempoStretched } from '@/lib/beatGrid';
+import { stretchedBufferCacheKey } from '@/audio/timeStretch';
 import type { AudioClock } from './AudioClock';
 import { AssetLoadError, type AudioBufferCache } from './AudioBufferCache';
 import { ClipNode } from './ClipNode';
@@ -106,13 +108,21 @@ export class PlaybackScheduler {
 
     for (const clip of this.deps.getClips()) {
       if (this.voices.has(clip.id) || this.completed.has(clip.id)) continue;
-      const buffer = this.deps.buffers.get(clip.assetId);
+      const needsWsola = isClipTempoStretched(clip) && getClipPreservePitch(clip);
+      const ratio = getClipTempoRatio(clip);
+      const buffer = needsWsola
+        ? this.deps.buffers.getStretched(clip.assetId, ratio)
+        : this.deps.buffers.get(clip.assetId);
       const clipEnd = clip.start + effectiveClipDuration(clip, buffer?.duration);
       if (clipEnd <= position) continue;
       if (clip.start > prefetchEnd) continue;
 
       if (!buffer) {
-        this.requestBuffer(clip.assetId);
+        if (needsWsola) {
+          this.requestStretchedBuffer(clip.assetId, ratio);
+        } else {
+          this.requestBuffer(clip.assetId);
+        }
         continue;
       }
       if (clip.start <= windowEnd) this.scheduleClip(clip, buffer);
@@ -148,7 +158,10 @@ export class PlaybackScheduler {
     this.running = true;
     for (const clip of this.deps.getClips()) {
       if (this.voices.has(clip.id)) continue;
-      const buffer = this.deps.buffers.get(clip.assetId);
+      const needsWsola = isClipTempoStretched(clip) && getClipPreservePitch(clip);
+      const buffer = needsWsola
+        ? this.deps.buffers.getStretched(clip.assetId, getClipTempoRatio(clip))
+        : this.deps.buffers.get(clip.assetId);
       if (buffer) this.scheduleClip(clip, buffer, 0);
     }
     this.running = false;
@@ -180,6 +193,23 @@ export class PlaybackScheduler {
         if (err instanceof AssetLoadError) this.deps.onAssetError(assetId, err);
       })
       .finally(() => this.loadRequested.delete(assetId));
+  }
+
+  private requestStretchedBuffer(assetId: string, tempoRatio: number): void {
+    const buffers = this.deps.buffers;
+    const key = stretchedBufferCacheKey(assetId, tempoRatio);
+    if (buffers.getFailure(assetId) || buffers.isLoading(key) || this.loadRequested.has(key)) return;
+    this.loadRequested.add(key);
+    const session = this.session;
+    buffers
+      .loadStretched(assetId, tempoRatio)
+      .then(() => {
+        if (this.running && session === this.session) this.tick();
+      })
+      .catch((err: unknown) => {
+        if (err instanceof AssetLoadError) this.deps.onAssetError(assetId, err);
+      })
+      .finally(() => this.loadRequested.delete(key));
   }
 
   private scheduleClip(clip: ProjectClip, buffer: AudioBuffer, minLead = MIN_SCHEDULE_LEAD_SEC): void {

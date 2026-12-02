@@ -32,6 +32,8 @@ import { cn } from '@/lib/cn';
 
 interface ExportPanelProps {
   project: ProjectRecord;
+  /** Simplified beginner-friendly layout used in Simple Mode (hides sample rate / bit depth / channel clutter while keeping WAV & MP3 export). */
+  simplified?: boolean;
   /** Optional callback to import the exported audio file back into the project library for immediate verification. */
   onReimportExportedFile?: (file: File) => void;
 }
@@ -63,7 +65,11 @@ interface CompletedDownload {
  *   and "Re-import into Library" verification button
  * - Always revokes generated Object URLs on replacement or unmount
  */
-export function ExportPanel({ project, onReimportExportedFile }: ExportPanelProps) {
+export function ExportPanel({
+  project,
+  simplified = false,
+  onReimportExportedFile,
+}: ExportPanelProps) {
   const initialPrefs = useRef(loadExportPreferences(project.sampleRate));
 
   const [format, setFormat] = useState<ExportFormat>(initialPrefs.current.format);
@@ -273,7 +279,12 @@ export function ExportPanel({ project, onReimportExportedFile }: ExportPanelProp
 
       {/* Export Configuration Controls */}
       <div className="p-5">
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
+        <div
+          className={cn(
+            'grid gap-4 sm:grid-cols-2',
+            simplified ? 'lg:grid-cols-2' : 'lg:grid-cols-5',
+          )}
+        >
           {/* 1. Export Format (WAV / MP3) */}
           <div>
             <span className="block text-xs font-medium text-fg-muted">
@@ -299,92 +310,97 @@ export function ExportPanel({ project, onReimportExportedFile }: ExportPanelProp
                       : 'text-fg-muted hover:text-fg',
                   )}
                 >
-                  {fmt}
+                  {fmt === 'wav' && simplified ? 'WAV (Best Quality)' : fmt === 'mp3' && simplified ? 'MP3 (Smaller File)' : fmt}
                 </button>
               ))}
             </div>
           </div>
 
-          {/* 2. Conditional Format Quality Control: WAV Bit Depth OR MP3 Bitrate */}
-          {format === 'wav' ? (
-            <label className="block" data-testid="export-wav-bitdepth-group">
+          {/* 2. Conditional Format Quality Control: WAV Bit Depth OR MP3 Bitrate (Studio Mode) */}
+          {!simplified &&
+            (format === 'wav' ? (
+              <label className="block" data-testid="export-wav-bitdepth-group">
+                <span className="block text-xs font-medium text-fg-muted">
+                  WAV Bit Depth
+                </span>
+                <select
+                  aria-label="WAV bit depth"
+                  data-testid="export-wav-bitdepth-select"
+                  disabled={isExporting}
+                  value={wavBitDepth}
+                  onChange={(e) => setWavBitDepth(Number(e.target.value) as WavBitDepth)}
+                  className="mt-1 h-9 w-full rounded-xl border border-white/10 bg-ink-900/80 px-3 text-xs text-fg outline-none focus:border-violet-400"
+                >
+                  <option value={16}>16-bit PCM (Standard CD Quality)</option>
+                  <option value={24}>24-bit PCM (Studio High Resolution)</option>
+                </select>
+              </label>
+            ) : (
+              <label className="block" data-testid="export-mp3-bitrate-group">
+                <span className="block text-xs font-medium text-fg-muted">
+                  MP3 Bitrate
+                </span>
+                <select
+                  aria-label="MP3 bitrate"
+                  data-testid="export-mp3-bitrate-select"
+                  disabled={isExporting}
+                  value={mp3BitrateKbps}
+                  onChange={(e) =>
+                    setMp3BitrateKbps(Number(e.target.value) as Mp3BitrateKbps)
+                  }
+                  className="mt-1 h-9 w-full rounded-xl border border-white/10 bg-ink-900/80 px-3 text-xs text-fg outline-none focus:border-violet-400"
+                >
+                  <option value={128}>128 kbps (Compact)</option>
+                  <option value={192}>192 kbps (Balanced)</option>
+                  <option value={256}>256 kbps (High Quality)</option>
+                  <option value={320}>320 kbps (Maximum Quality)</option>
+                </select>
+              </label>
+            ))}
+
+          {/* 3. Sample Rate (Studio Mode) */}
+          {!simplified && (
+            <label className="block">
               <span className="block text-xs font-medium text-fg-muted">
-                WAV Bit Depth
+                Sample Rate
               </span>
               <select
-                aria-label="WAV bit depth"
-                data-testid="export-wav-bitdepth-select"
+                aria-label="Export sample rate"
+                data-testid="export-samplerate-select"
                 disabled={isExporting}
-                value={wavBitDepth}
-                onChange={(e) => setWavBitDepth(Number(e.target.value) as WavBitDepth)}
-                className="mt-1 h-9 w-full rounded-xl border border-white/10 bg-ink-900/80 px-3 text-xs text-fg outline-none focus:border-violet-400"
-              >
-                <option value={16}>16-bit PCM (Standard CD Quality)</option>
-                <option value={24}>24-bit PCM (Studio High Resolution)</option>
-              </select>
-            </label>
-          ) : (
-            <label className="block" data-testid="export-mp3-bitrate-group">
-              <span className="block text-xs font-medium text-fg-muted">
-                MP3 Bitrate
-              </span>
-              <select
-                aria-label="MP3 bitrate"
-                data-testid="export-mp3-bitrate-select"
-                disabled={isExporting}
-                value={mp3BitrateKbps}
+                value={sampleRate}
                 onChange={(e) =>
-                  setMp3BitrateKbps(Number(e.target.value) as Mp3BitrateKbps)
+                  setSampleRate(Number(e.target.value) as ExportSampleRate)
                 }
-                className="mt-1 h-9 w-full rounded-xl border border-white/10 bg-ink-900/80 px-3 text-xs text-fg outline-none focus:border-violet-400"
+                className="mt-1 h-9 w-full rounded-xl border border-white/10 bg-ink-900/80 px-3 font-mono text-xs text-fg outline-none focus:border-violet-400"
               >
-                <option value={128}>128 kbps (Compact)</option>
-                <option value={192}>192 kbps (Balanced)</option>
-                <option value={256}>256 kbps (High Quality)</option>
-                <option value={320}>320 kbps (Maximum Quality)</option>
+                <option value={44100}>44.1 kHz (44100 Hz)</option>
+                <option value={48000}>48.0 kHz (48000 Hz)</option>
               </select>
             </label>
           )}
 
-          {/* 3. Sample Rate (44.1 kHz / 48 kHz) */}
-          <label className="block">
-            <span className="block text-xs font-medium text-fg-muted">
-              Sample Rate
-            </span>
-            <select
-              aria-label="Export sample rate"
-              data-testid="export-samplerate-select"
-              disabled={isExporting}
-              value={sampleRate}
-              onChange={(e) =>
-                setSampleRate(Number(e.target.value) as ExportSampleRate)
-              }
-              className="mt-1 h-9 w-full rounded-xl border border-white/10 bg-ink-900/80 px-3 font-mono text-xs text-fg outline-none focus:border-violet-400"
-            >
-              <option value={44100}>44.1 kHz (44100 Hz)</option>
-              <option value={48000}>48.0 kHz (48000 Hz)</option>
-            </select>
-          </label>
-
-          {/* 4. Channels (Stereo / Mono) */}
-          <label className="block">
-            <span className="block text-xs font-medium text-fg-muted">
-              Channels
-            </span>
-            <select
-              aria-label="Export channels"
-              data-testid="export-channels-select"
-              disabled={isExporting}
-              value={channels}
-              onChange={(e) =>
-                setChannels(Number(e.target.value) as ExportChannelCount)
-              }
-              className="mt-1 h-9 w-full rounded-xl border border-white/10 bg-ink-900/80 px-3 text-xs text-fg outline-none focus:border-violet-400"
-            >
-              <option value={2}>Stereo (2 Channels)</option>
-              <option value={1}>Mono (1 Channel)</option>
-            </select>
-          </label>
+          {/* 4. Channels (Studio Mode) */}
+          {!simplified && (
+            <label className="block">
+              <span className="block text-xs font-medium text-fg-muted">
+                Channels
+              </span>
+              <select
+                aria-label="Export channels"
+                data-testid="export-channels-select"
+                disabled={isExporting}
+                value={channels}
+                onChange={(e) =>
+                  setChannels(Number(e.target.value) as ExportChannelCount)
+                }
+                className="mt-1 h-9 w-full rounded-xl border border-white/10 bg-ink-900/80 px-3 text-xs text-fg outline-none focus:border-violet-400"
+              >
+                <option value={2}>Stereo (2 Channels)</option>
+                <option value={1}>Mono (1 Channel)</option>
+              </select>
+            </label>
+          )}
 
           {/* 5. Output Filename */}
           <label className="block">

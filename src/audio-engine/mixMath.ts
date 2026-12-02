@@ -1,4 +1,5 @@
 import type { FadeCurve, ProjectClip, ProjectTrack } from '@/types/project';
+import { getClipPreservePitch, getClipTempoRatio, isClipTempoStretched } from '@/lib/beatGrid';
 import type { ClipPlaybackPlan } from './types';
 
 /**
@@ -115,11 +116,30 @@ export function buildEnvelopeBreakpoints(
 }
 
 /**
- * Clip length actually playable, clamped to the decoded buffer.
+ * Clip length actually playable (in timeline seconds), clamped to the playback
+ * buffer (original buffer for 1.0× or Varispeed; WSOLA-stretched buffer when
+ * `tempoRatio !== 1` and `preservePitch !== false`).
  */
-export function effectiveClipDuration(clip: Pick<ProjectClip, 'duration' | 'offset'>, bufferDuration?: number): number {
+export function effectiveClipDuration(
+  clip: Pick<ProjectClip, 'duration' | 'offset' | 'tempoRatio' | 'preservePitch'>,
+  bufferDuration?: number,
+): number {
   const declared = Math.max(0, clip.duration);
   if (bufferDuration === undefined) return declared;
+  const ratio = getClipTempoRatio(clip);
+  const stretched = isClipTempoStretched(clip);
+  const preservePitch = getClipPreservePitch(clip);
+
+  if (stretched && preservePitch) {
+    // Buffer is already time-stretched to length `origDuration / ratio`
+    const stretchedOffset = Math.max(0, clip.offset) / ratio;
+    return Math.max(0, Math.min(declared, bufferDuration - stretchedOffset));
+  }
+  if (stretched && !preservePitch) {
+    // Varispeed plays original buffer at `playbackRate = ratio`
+    const remainingTimeline = (bufferDuration - Math.max(0, clip.offset)) / ratio;
+    return Math.max(0, Math.min(declared, remainingTimeline));
+  }
   return Math.max(0, Math.min(declared, bufferDuration - Math.max(0, clip.offset)));
 }
 
@@ -128,7 +148,7 @@ export function effectiveClipDuration(clip: Pick<ProjectClip, 'duration' | 'offs
  * (timeline seconds). Returns `null` if the clip has already finished.
  */
 export function computeClipPlayback(
-  clip: Pick<ProjectClip, 'start' | 'duration' | 'offset'>,
+  clip: Pick<ProjectClip, 'start' | 'duration' | 'offset' | 'tempoRatio' | 'preservePitch'>,
   position: number,
   bufferDuration?: number,
 ): ClipPlaybackPlan | null {
@@ -137,11 +157,40 @@ export function computeClipPlayback(
   const clipEnd = clip.start + effectiveDuration;
   if (position >= clipEnd - 1e-6) return null;
   const localStart = Math.max(0, position - clip.start);
+  const playDuration = effectiveDuration - localStart;
+  const ratio = getClipTempoRatio(clip);
+  const stretched = isClipTempoStretched(clip);
+  const preservePitch = getClipPreservePitch(clip);
+
+  if (stretched && preservePitch) {
+    return {
+      localStart,
+      sourceOffset: Math.max(0, clip.offset) / ratio + localStart,
+      playDuration,
+      effectiveDuration,
+      playbackRate: 1,
+      bufferDurationToRead: playDuration,
+    };
+  }
+
+  if (stretched && !preservePitch) {
+    return {
+      localStart,
+      sourceOffset: Math.max(0, clip.offset) + localStart * ratio,
+      playDuration,
+      effectiveDuration,
+      playbackRate: ratio,
+      bufferDurationToRead: playDuration * ratio,
+    };
+  }
+
   return {
     localStart,
     sourceOffset: Math.max(0, clip.offset) + localStart,
-    playDuration: effectiveDuration - localStart,
+    playDuration,
     effectiveDuration,
+    playbackRate: 1,
+    bufferDurationToRead: playDuration,
   };
 }
 
@@ -165,6 +214,8 @@ export function clipSignature(clip: ProjectClip): string {
     clip.fadeIn?.curve,
     clip.fadeOut?.duration,
     clip.fadeOut?.curve,
+    getClipTempoRatio(clip),
+    getClipPreservePitch(clip),
   ]);
 }
 

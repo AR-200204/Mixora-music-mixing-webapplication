@@ -1,5 +1,6 @@
 import { createId } from '@/lib/id';
 import type {
+  EditorMode,
   NewProjectInput,
   ProjectAccent,
   ProjectClip,
@@ -8,6 +9,7 @@ import type {
   ProjectTrack,
 } from '@/types/project';
 import { CURRENT_PROJECT_SCHEMA_VERSION } from '@/types/project';
+import { DEFAULT_BEAT_GRID_SETTINGS, normalizeBeatGridSettings } from '@/lib/beatGrid';
 
 const DEFAULT_TRACK_COLORS: Record<ProjectAccent, string> = {
   violet: '#a78bfa',
@@ -66,6 +68,7 @@ export function createProjectRecord(
     sampleRate: 44100,
     accent,
     waveSeed: options?.waveSeed ?? Math.floor(Math.random() * 10_000) + 1,
+    editorMode: input.editorMode ?? 'simple',
     tracks: [mainTrack],
     clips: {},
     master: {
@@ -75,6 +78,7 @@ export function createProjectRecord(
     simple: {
       mainTrackId: mainTrack.id,
     },
+    beatGrid: { ...DEFAULT_BEAT_GRID_SETTINGS },
   };
 }
 
@@ -112,15 +116,22 @@ export function normalizeProjectRecord(record: ProjectRecord): ProjectRecord {
       ? record.simple.mainTrackId
       : tracks[0]!.id;
 
+  const editorMode: EditorMode =
+    record.editorMode === 'studio' || record.editorMode === 'simple'
+      ? record.editorMode
+      : 'simple';
+
   return {
     ...record,
     schemaVersion: CURRENT_PROJECT_SCHEMA_VERSION,
     sampleRate: record.sampleRate ?? 44100,
     accent,
     waveSeed: typeof record.waveSeed === 'number' ? record.waveSeed : 17,
+    editorMode,
     tracks,
     clips: record.clips && typeof record.clips === 'object' ? record.clips : {},
     master: record.master ?? { volume: 1, effects: [] },
     simple: { mainTrackId },
+    beatGrid: normalizeBeatGridSettings(record.beatGrid),
   };
 }

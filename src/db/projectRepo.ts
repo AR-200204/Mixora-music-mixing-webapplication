@@ -232,10 +232,12 @@ export function areProjectsEquivalent(a: ProjectRecord, b: ProjectRecord): boole
       sampleRate: normalized.sampleRate,
       accent: normalized.accent,
       waveSeed: normalized.waveSeed,
+      editorMode: normalized.editorMode,
       tracks: normalized.tracks,
       clips: normalized.clips,
       master: normalized.master,
       simple: normalized.simple,
+      beatGrid: normalized.beatGrid,
     };
   };
   return JSON.stringify(strip(a)) === JSON.stringify(strip(b));

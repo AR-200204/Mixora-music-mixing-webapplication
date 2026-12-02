@@ -23,6 +23,8 @@ import {
 import { WaveformPreviewStage } from '@/components/editor/WaveformPreviewStage';
 import { ProjectMixPlaybackPanel } from '@/components/editor/ProjectMixPlaybackPanel';
 import { ExportPanel } from '@/components/editor/ExportPanel';
+import { ModeSwitcher } from '@/components/editor/ModeSwitcher';
+import { SimpleModeWorkspace } from '@/components/editor/SimpleModeWorkspace';
 import { AutosaveController } from '@/db/autosave';
 import { projectRepo } from '@/db/projectRepo';
 import { audioAssetService } from '@/db/audioAssetService';
@@ -42,25 +44,39 @@ import { PROJECT_NAME_MAX, validateProjectName } from '@/lib/projectName';
 import { createId } from '@/lib/id';
 import {
   addClipFromAsset,
+  alignClipToBeatInProject,
   applyCrossfadeBetweenClips,
   deleteClipFromProject,
   moveClipInProject,
   splitClipAtPlayhead,
   trimClipLeftInProject,
   trimClipRightInProject,
+  updateClipTempoInProject,
+  updateProjectBeatGridInProject,
   validateAndUpdateClipProperties,
   type ApplyCrossfadeOptions,
   type ClipPropertyPatch,
+  type ClipTempoPatch,
 } from '@/lib/timelineEditing';
+import { getProjectBeatGrid, snapTimeToBeatGrid } from '@/lib/beatGrid';
 import {
   TimelineHistoryManager,
   type TimelineHistorySnapshot,
 } from '@/lib/timelineHistory';
+import {
+  appendSongToSimpleMix,
+  reorderSimpleModeClip,
+  setSimpleModeCrossfade,
+  switchProjectEditorMode,
+  updateSimpleClipControls,
+} from '@/lib/simpleMode';
 import { cn } from '@/lib/cn';
 import type {
   AudioAssetRecord,
+  EditorMode,
   EffectSpec,
   ProjectAccent,
+  ProjectBeatGridSettings,
   ProjectRecord,
   SaveStatus,
 } from '@/types/project';
@@ -396,6 +412,62 @@ export function ProjectWorkspacePage() {
     [selectedAssetId],
   );
 
+  const handleUpdateAssetBpm = useCallback(
+    async (asset: AudioAssetRecord, manualBpm: number | null) => {
+      if (!projectId) return;
+      setLocalSaveStatus((prev) => ({ state: 'saving', lastSavedAt: prev.lastSavedAt }));
+      try {
+        const updated = await audioAssetService.updateAssetBpm(
+          projectId,
+          asset.id,
+          manualBpm,
+        );
+        setAssets((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+
+        // Re-sync any clips referencing this asset that have `syncToProjectBpm === true`
+        const currentDraft = draftRef.current;
+        if (currentDraft) {
+          let syncedProject = currentDraft;
+          let changed = false;
+          for (const clip of Object.values(currentDraft.clips)) {
+            if (clip.assetId === updated.id && clip.syncToProjectBpm) {
+              syncedProject = updateClipTempoInProject(
+                syncedProject,
+                clip.id,
+                { syncToProjectBpm: true },
+                updated,
+              );
+              changed = true;
+            }
+          }
+          if (changed) {
+            applyDraftChange(syncedProject);
+          }
+        }
+
+        setLocalSaveStatus({ state: 'saved', lastSavedAt: Date.now() });
+        void reloadProjects();
+        notify({
+          tone: 'success',
+          title: manualBpm !== null ? 'BPM updated' : 'BPM reset',
+          description:
+            manualBpm !== null
+              ? `"${asset.fileName}" BPM set to ${updated.manualBpm} BPM.`
+              : `"${asset.fileName}" restored to auto-detected BPM.`,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Could not update BPM.';
+        setLocalSaveStatus((prev) => ({
+          state: 'error',
+          lastSavedAt: prev.lastSavedAt,
+          errorMessage: msg,
+        }));
+        throw err;
+      }
+    },
+    [applyDraftChange, notify, projectId, reloadProjects],
+  );
+
   const handleRemoveAsset = useCallback(
     async (asset: AudioAssetRecord) => {
       if (!projectId) return;
@@ -445,7 +517,7 @@ export function ProjectWorkspacePage() {
         });
       }
     },
-    [notify, projectId, reloadProjects],
+    [applyDraftChange, notify, projectId, reloadProjects],
   );
 
   const selectedAsset = assets.find((a) => a.id === selectedAssetId) ?? null;
@@ -641,6 +713,13 @@ export function ProjectWorkspacePage() {
     });
   };
 
+  const handleTrackPanChange = (trackId: string, pan: number) => {
+    applyDraftChange({
+      ...draft,
+      tracks: draft.tracks.map((t) => (t.id === trackId ? { ...t, pan } : t)),
+    });
+  };
+
   const handleTrackMuteToggle = (trackId: string) => {
     applyDraftChange({
       ...draft,
@@ -700,10 +779,53 @@ export function ProjectWorkspacePage() {
   const handleQuickAddAssetToTimeline = (asset: AudioAssetRecord) => {
     const mainTrackId = draft.simple.mainTrackId || draft.tracks[0]?.id;
     if (!mainTrackId) return;
-    // Append after the last clip on the main track
+    // Append after the last clip on the main track (snapping to beat grid if enabled)
     const mainClips = Object.values(draft.clips).filter((c) => c.trackId === mainTrackId);
-    const nextStart = mainClips.reduce((max, c) => Math.max(max, c.start + c.duration), 0);
+    const rawStart = mainClips.reduce((max, c) => Math.max(max, c.start + c.duration), 0);
+    const nextStart = snapTimeToBeatGrid(rawStart, getProjectBeatGrid(draft));
     handleAddClipToTrack(mainTrackId, asset, { startSec: nextStart });
+  };
+
+  const handleUpdateBeatGrid = (
+    patch: Partial<ProjectBeatGridSettings>,
+    historyLabel?: string,
+  ) => {
+    const assetsMap = new Map(assets.map((a) => [a.id, a]));
+    const nextProject = updateProjectBeatGridInProject(draft, patch, assetsMap);
+    applyDraftChange(nextProject, historyLabel);
+  };
+
+  const handleUpdateClipTempo = (
+    clipId: string,
+    patch: ClipTempoPatch,
+    historyLabel?: string,
+  ) => {
+    const clip = draft.clips[clipId];
+    if (!clip) return;
+    const asset = assets.find((a) => a.id === clip.assetId);
+    const nextProject = updateClipTempoInProject(draft, clipId, patch, asset);
+    applyDraftChange(nextProject, historyLabel);
+  };
+
+  const handleAlignClipToBeat = (clipId: string) => {
+    const clip = draft.clips[clipId];
+    if (!clip) return;
+    const asset = assets.find((a) => a.id === clip.assetId);
+    const nextProject = alignClipToBeatInProject(draft, clipId, asset);
+    if (nextProject === draft) {
+      notify({
+        tone: 'info',
+        title: 'Already aligned',
+        description: `"${clip.name}" is already aligned to the beat grid.`,
+      });
+      return;
+    }
+    applyDraftChange(nextProject, `Align "${clip.name}" to beat`);
+    notify({
+      tone: 'success',
+      title: 'Aligned to beat',
+      description: `Aligned "${clip.name}" using its first beat offset.`,
+    });
   };
 
   const handleSplitSelectedClip = () => {
@@ -805,6 +927,71 @@ export function ProjectWorkspacePage() {
     applyDraftChange(nextProject, label);
   };
 
+  const handleSwitchMode = (nextMode: EditorMode) => {
+    if (draft.editorMode === nextMode) return;
+    const nextProject = switchProjectEditorMode(draft, nextMode);
+    // Do not push mode switch onto undo stack or disrupt active playback; persist immediately.
+    applyDraftChange(nextProject);
+    void autosaveRef.current?.flush();
+  };
+
+  const handleSimpleAppendSong = (asset: AudioAssetRecord) => {
+    const result = appendSongToSimpleMix(draft, asset);
+    if (!result) return;
+    setSelectedClipId(result.clip.id);
+    applyDraftChange(result.project, `Add "${result.clip.name}" to mix`);
+  };
+
+  const handleSimpleReorderClip = (clipId: string, targetIndex: number) => {
+    const nextProject = reorderSimpleModeClip(draft, clipId, targetIndex);
+    applyDraftChange(nextProject, 'Rearrange song order');
+  };
+
+  const handleSimpleUpdateClip = (
+    clipId: string,
+    patch: {
+      gain?: number;
+      fadeInSec?: number;
+      fadeOutSec?: number;
+      sourceStart?: number;
+      sourceEnd?: number;
+    },
+    historyLabel?: string,
+  ) => {
+    const clip = draft.clips[clipId];
+    if (!clip) return;
+    const asset = assets.find((a) => a.id === clip.assetId);
+    const assetDur = asset?.durationSec ?? clip.offset + clip.duration;
+    const nextProject = updateSimpleClipControls(draft, clipId, patch, assetDur);
+    applyDraftChange(nextProject, historyLabel);
+  };
+
+  const handleSimpleSetCrossfade = (
+    leadingClipId: string,
+    trailingClipId: string,
+    durationSec: number,
+  ) => {
+    const nextProject = setSimpleModeCrossfade(
+      draft,
+      leadingClipId,
+      trailingClipId,
+      durationSec,
+      'equalPower',
+    );
+    applyDraftChange(
+      nextProject,
+      durationSec > 0 ? `Crossfade songs (${durationSec.toFixed(1)}s)` : 'Remove crossfade',
+    );
+    notify({
+      tone: 'success',
+      title: durationSec > 0 ? 'Crossfade applied' : 'Crossfade removed',
+      description:
+        durationSec > 0
+          ? `Smooth ${durationSec.toFixed(1)}s equal-power blend between your songs.`
+          : 'Songs now play back-to-back without overlap.',
+    });
+  };
+
   const handleDeleteProject = async () => {
     try {
       autosaveRef.current?.dispose();
@@ -885,84 +1072,141 @@ export function ProjectWorkspacePage() {
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <Badge tone="violet">{pluralize(assets.length, 'audio file')}</Badge>
-              <Badge tone="blue">{formatBytes(totalLibraryBytes)}</Badge>
-              <Badge tone="cyan">{draft.sampleRate / 1000} kHz</Badge>
+            <div className="flex flex-wrap items-center gap-3">
+              <ModeSwitcher mode={draft.editorMode} onChange={handleSwitchMode} />
+              <div className="hidden flex-wrap items-center gap-2 sm:flex">
+                <Badge tone="violet">{pluralize(assets.length, 'audio file')}</Badge>
+                <Badge tone="blue">{formatBytes(totalLibraryBytes)}</Badge>
+                <Badge tone="cyan">{draft.sampleRate / 1000} kHz</Badge>
+              </div>
             </div>
           </div>
         </div>
       </div>
 
-      {/* Main Editor Workspace: Audio Library (Left) + Preview Stage & Timeline Editor (Right) */}
+      {/* Main Editor Workspace: Shared Audio Library (Left) + Active Mode View (Right) */}
       <div className="grid gap-6 lg:grid-cols-[400px_1fr] xl:grid-cols-[440px_1fr]">
-        <AudioLibraryPanel
-          assets={assets}
-          selectedAssetId={selectedAsset?.id ?? null}
-          playingAssetId={playingAssetId}
-          playProgressFraction={playProgressFraction}
-          isImporting={isImporting}
-          importProgressText={importProgressText}
-          alerts={importAlerts}
-          onDismissAlert={(id) => setImportAlerts((list) => list.filter((a) => a.id !== id))}
-          onClearAlerts={() => setImportAlerts([])}
-          onImportFiles={(files) => void handleImportFiles(files)}
-          onSelectAsset={handleSelectAsset}
-          onTogglePlayAsset={handleTogglePlayAsset}
-          onRemoveAsset={(asset) => void handleRemoveAsset(asset)}
-          onQuickAddAssetToTimeline={handleQuickAddAssetToTimeline}
-        />
+        <div className="flex flex-col gap-6">
+          <AudioLibraryPanel
+            assets={assets}
+            selectedAssetId={selectedAsset?.id ?? null}
+            playingAssetId={playingAssetId}
+            playProgressFraction={playProgressFraction}
+            isImporting={isImporting}
+            importProgressText={importProgressText}
+            alerts={importAlerts}
+            onDismissAlert={(id) => setImportAlerts((list) => list.filter((a) => a.id !== id))}
+            onClearAlerts={() => setImportAlerts([])}
+            onImportFiles={(files) => void handleImportFiles(files)}
+            onSelectAsset={handleSelectAsset}
+            onTogglePlayAsset={handleTogglePlayAsset}
+            onRemoveAsset={(asset) => void handleRemoveAsset(asset)}
+            onQuickAddAssetToTimeline={
+              draft.editorMode === 'simple'
+                ? handleSimpleAppendSong
+                : handleQuickAddAssetToTimeline
+            }
+            onUpdateAssetBpm={handleUpdateAssetBpm}
+          />
+
+          {/* Keep single-song WaveSurfer preview accessible in Simple Mode too */}
+          {draft.editorMode === 'simple' && selectedAsset && (
+            <WaveformPreviewStage
+              asset={selectedAsset}
+              autoPlayToken={autoPlayToken}
+              onPlaybackChange={handlePlaybackChange}
+            />
+          )}
+        </div>
 
         <div className="flex flex-col gap-6">
-          <WaveformPreviewStage
-            asset={selectedAsset}
-            autoPlayToken={autoPlayToken}
-            onPlaybackChange={handlePlaybackChange}
-          />
+          {draft.editorMode === 'simple' ? (
+            <SimpleModeWorkspace
+              project={draft}
+              assets={assets}
+              selectedClipId={selectedClipId}
+              onSelectClip={setSelectedClipId}
+              snapshot={engineSnapshot}
+              position={enginePosition}
+              canUndo={historySnap?.canUndo ?? false}
+              canRedo={historySnap?.canRedo ?? false}
+              undoLabel={historySnap?.undoLabel ?? null}
+              redoLabel={historySnap?.redoLabel ?? null}
+              onUndo={handleUndo}
+              onRedo={handleRedo}
+              onTogglePlay={() => void engineTogglePlay()}
+              onStop={engineStop}
+              onRestart={() => void engineRestart()}
+              onSeek={engineSeek}
+              onMasterVolumeChange={handleMasterVolumeChange}
+              onAppendSong={handleSimpleAppendSong}
+              onReorderClip={handleSimpleReorderClip}
+              onUpdateSimpleClip={handleSimpleUpdateClip}
+              onSetSimpleCrossfade={handleSimpleSetCrossfade}
+              onUpdateBeatGrid={handleUpdateBeatGrid}
+              onUpdateClipTempo={handleUpdateClipTempo}
+              onSplitSelectedClip={handleSplitSelectedClip}
+              onRemoveClip={handleRemoveClip}
+              onSwitchToStudioMode={() => handleSwitchMode('studio')}
+              onReimportExportedFile={(file) => void handleImportFiles([file])}
+            />
+          ) : (
+            <div data-testid="studio-mode-workspace" className="flex flex-col gap-6">
+              <WaveformPreviewStage
+                asset={selectedAsset}
+                autoPlayToken={autoPlayToken}
+                onPlaybackChange={handlePlaybackChange}
+              />
 
-          {/* M3 + M4 Interactive Multi-Track Timeline Editor & Mix Engine */}
-          <ProjectMixPlaybackPanel
-            project={draft}
-            assets={assets}
-            selectedAsset={selectedAsset}
-            selectedClipId={selectedClipId}
-            onSelectClip={setSelectedClipId}
-            snapshot={engineSnapshot}
-            position={enginePosition}
-            canUndo={historySnap?.canUndo ?? false}
-            canRedo={historySnap?.canRedo ?? false}
-            undoLabel={historySnap?.undoLabel ?? null}
-            redoLabel={historySnap?.redoLabel ?? null}
-            onUndo={handleUndo}
-            onRedo={handleRedo}
-            onTogglePlay={() => void engineTogglePlay()}
-            onStop={engineStop}
-            onRestart={() => void engineRestart()}
-            onSeek={engineSeek}
-            onMasterVolumeChange={handleMasterVolumeChange}
-            onTrackVolumeChange={handleTrackVolumeChange}
-            onTrackMuteToggle={handleTrackMuteToggle}
-            onTrackSoloToggle={handleTrackSoloToggle}
-            onAddTrack={handleAddTrack}
-            onAddClipToTrack={handleAddClipToTrack}
-            onBeginClipGesture={handleBeginClipGesture}
-            onMoveClipPreview={handleMoveClipPreview}
-            onTrimClipLeftPreview={handleTrimClipLeftPreview}
-            onTrimClipRightPreview={handleTrimClipRightPreview}
-            onCommitClipGesture={handleCommitClipGesture}
-            onSplitSelectedClip={handleSplitSelectedClip}
-            onRemoveClip={handleRemoveClip}
-            onApplyClipProperties={handleApplyClipProperties}
-            onApplyCrossfade={handleApplyCrossfade}
-            onUpdateTrackEffects={handleUpdateTrackEffects}
-            onUpdateMasterEffects={handleUpdateMasterEffects}
-          />
+              {/* Studio Mode: Interactive Multi-Track Timeline Editor, Effects & Mix Engine */}
+              <ProjectMixPlaybackPanel
+                project={draft}
+                assets={assets}
+                selectedAsset={selectedAsset}
+                selectedClipId={selectedClipId}
+                onSelectClip={setSelectedClipId}
+                snapshot={engineSnapshot}
+                position={enginePosition}
+                canUndo={historySnap?.canUndo ?? false}
+                canRedo={historySnap?.canRedo ?? false}
+                undoLabel={historySnap?.undoLabel ?? null}
+                redoLabel={historySnap?.redoLabel ?? null}
+                onUndo={handleUndo}
+                onRedo={handleRedo}
+                onTogglePlay={() => void engineTogglePlay()}
+                onStop={engineStop}
+                onRestart={() => void engineRestart()}
+                onSeek={engineSeek}
+                onMasterVolumeChange={handleMasterVolumeChange}
+                onTrackVolumeChange={handleTrackVolumeChange}
+                onTrackPanChange={handleTrackPanChange}
+                onTrackMuteToggle={handleTrackMuteToggle}
+                onTrackSoloToggle={handleTrackSoloToggle}
+                onAddTrack={handleAddTrack}
+                onAddClipToTrack={handleAddClipToTrack}
+                onBeginClipGesture={handleBeginClipGesture}
+                onMoveClipPreview={handleMoveClipPreview}
+                onTrimClipLeftPreview={handleTrimClipLeftPreview}
+                onTrimClipRightPreview={handleTrimClipRightPreview}
+                onCommitClipGesture={handleCommitClipGesture}
+                onSplitSelectedClip={handleSplitSelectedClip}
+                onRemoveClip={handleRemoveClip}
+                onApplyClipProperties={handleApplyClipProperties}
+                onUpdateBeatGrid={handleUpdateBeatGrid}
+                onUpdateClipTempo={handleUpdateClipTempo}
+                onAlignClipToBeat={handleAlignClipToBeat}
+                onApplyCrossfade={handleApplyCrossfade}
+                onUpdateTrackEffects={handleUpdateTrackEffects}
+                onUpdateMasterEffects={handleUpdateMasterEffects}
+              />
 
-          {/* M6 Offline Audio Rendering & Export Panel (WAV / MP3) */}
-          <ExportPanel
-            project={draft}
-            onReimportExportedFile={(file) => void handleImportFiles([file])}
-          />
+              {/* Studio Mode: Full Offline Audio Rendering & Export Panel (WAV / MP3) */}
+              <ExportPanel
+                project={draft}
+                onReimportExportedFile={(file) => void handleImportFiles([file])}
+              />
+            </div>
+          )}
 
           {/* Project Overview & Configuration */}
           <div className="panel p-6">

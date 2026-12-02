@@ -6,6 +6,7 @@ import {
   type ApplyCrossfadeOptions,
   type ClipTransitionPair,
 } from '@/lib/timelineEditing';
+import { getBeatCrossfadePresets, getProjectBeatGrid } from '@/lib/beatGrid';
 import { Button } from '@/components/common/Button';
 import { Badge } from '@/components/common/Badge';
 
@@ -33,6 +34,8 @@ export function CrossfadeTransitionBar({
   onApplyCrossfade,
 }: CrossfadeTransitionBarProps) {
   const pairs = findTrackTransitionPairs(project);
+  const beatGrid = getProjectBeatGrid(project);
+  const beatPresets = getBeatCrossfadePresets(beatGrid.bpm);
   const [selectedPairId, setSelectedPairId] = useState<string>('');
   const [durationInput, setDurationInput] = useState<string>('1.0');
   const [curveInput, setCurveInput] = useState<FadeCurve>('equalPower');
@@ -123,6 +126,33 @@ export function CrossfadeTransitionBar({
       </div>
 
       <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex items-center gap-1" role="group" aria-label="Beat crossfade presets">
+          {beatPresets.map((preset) => (
+            <button
+              key={preset.beats}
+              type="button"
+              data-testid={`studio-crossfade-beat-preset-${preset.beats}`}
+              disabled={preset.durationSec > activePair.maxCrossfadeSec + 0.01}
+              title={`Apply ${preset.label} (${preset.durationSec.toFixed(2)}s at ${beatGrid.bpm} BPM) equal-power crossfade`}
+              onClick={() => {
+                setDurationInput(preset.durationSec.toFixed(2));
+                onApplyCrossfade(
+                  activePair.leadingClip.id,
+                  activePair.trailingClip.id,
+                  {
+                    durationSec: preset.durationSec,
+                    curve: curveInput,
+                    alignOverlap: true,
+                  },
+                );
+              }}
+              className="h-8 rounded-lg border border-white/10 bg-ink-850 px-2 text-[11px] font-medium text-cyan-200 transition hover:border-cyan-300/60 hover:bg-cyan-400/15 disabled:opacity-35"
+            >
+              {preset.label}
+            </button>
+          ))}
+        </div>
+
         <label className="flex items-center gap-1.5 text-xs text-fg-muted">
           <span>Duration (s)</span>
           <input

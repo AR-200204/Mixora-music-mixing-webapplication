@@ -17,6 +17,7 @@ import { Button } from '@/components/common/Button';
 import { Badge } from '@/components/common/Badge';
 import { IconButton } from '@/components/common/IconButton';
 import { LibraryWaveform } from './LibraryWaveform';
+import { AssetBpmBadgeEditor } from './AssetBpmBadgeEditor';
 import { MIXORA_ASSET_DRAG_MIME } from '@/lib/timelineEditing';
 import { formatBytes, formatDuration, pluralize } from '@/lib/format';
 import { cn } from '@/lib/cn';
@@ -44,6 +45,8 @@ interface AudioLibraryPanelProps {
   onRemoveAsset: (asset: AudioAssetRecord) => void;
   /** Quick action to add an audio asset onto the timeline. */
   onQuickAddAssetToTimeline?: (asset: AudioAssetRecord) => void;
+  /** Callback to persist a manual BPM override (or reset with null) in IndexedDB. */
+  onUpdateAssetBpm?: (asset: AudioAssetRecord, manualBpm: number | null) => Promise<void> | void;
 }
 
 /**
@@ -70,6 +73,7 @@ export function AudioLibraryPanel({
   onTogglePlayAsset,
   onRemoveAsset,
   onQuickAddAssetToTimeline,
+  onUpdateAssetBpm,
 }: AudioLibraryPanelProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
@@ -406,6 +410,11 @@ export function AudioLibraryPanel({
                       progressFraction={isSelected ? playProgressFraction : 0}
                     />
                   </div>
+
+                  {/* M8.1 Detected / Manual BPM Badge & Inline Editor */}
+                  {onUpdateAssetBpm && (
+                    <AssetBpmBadgeEditor asset={asset} onUpdateBpm={onUpdateAssetBpm} />
+                  )}
                 </li>
               );
             })}

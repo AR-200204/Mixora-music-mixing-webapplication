@@ -1,4 +1,6 @@
 import type { EffectSpec, ProjectClip, ProjectRecord, ProjectTrack } from '@/types/project';
+import { getClipPreservePitch, getClipTempoRatio, isClipTempoStretched } from '@/lib/beatGrid';
+import { stretchedBufferCacheKey } from '@/audio/timeStretch';
 import { AudioBufferCache, type AssetLoadError } from './AudioBufferCache';
 import { AudioClock } from './AudioClock';
 import { PlaybackScheduler } from './PlaybackScheduler';
@@ -93,7 +95,11 @@ export class AudioEngine {
   constructor(options: AudioEngineOptions) {
     this.options = options;
     this.startLeadSec = options.startLeadSec ?? 0.05;
-    this.buffers = new AudioBufferCache({ loadBlob: options.loadAssetBlob, maxBytes: options.maxCacheBytes });
+    this.buffers = new AudioBufferCache({
+      loadBlob: options.loadAssetBlob,
+      maxBytes: options.maxCacheBytes,
+      onStretchingChange: () => this.emitChange(),
+    });
     this.snapshot = this.buildSnapshot();
   }
 
@@ -132,12 +138,20 @@ export class AudioEngine {
     }
     this.clipSignatures = nextSignatures;
 
-    // Release decoded buffers no longer referenced by any clip.
-    const referenced = new Set(clips.map((c) => c.assetId));
+    // Release decoded & stretched buffers no longer referenced by any clip.
+    const referenced = new Set<string>();
+    const referencedAssets = new Set<string>();
+    for (const c of clips) {
+      referenced.add(c.assetId);
+      referencedAssets.add(c.assetId);
+      if (isClipTempoStretched(c) && getClipPreservePitch(c)) {
+        referenced.add(stretchedBufferCacheKey(c.assetId, getClipTempoRatio(c)));
+      }
+    }
     this.buffers.setReferencedAssets(referenced);
     let errorsChanged = false;
     for (const assetId of Object.keys(this.assetErrors)) {
-      if (!referenced.has(assetId)) {
+      if (!referencedAssets.has(assetId)) {
         delete this.assetErrors[assetId];
         errorsChanged = true;
       }
@@ -307,9 +321,18 @@ export class AudioEngine {
     this.patchTrack(trackId, { solo });
   }
 
+  setTrackPan(trackId: string, pan: number): void {
+    this.patchTrack(trackId, { pan });
+  }
+
   /** Current effective gain applied to a track bus (after mute/solo). */
   getTrackGain(trackId: string): number | undefined {
     return this.trackNodes.get(trackId)?.gain;
+  }
+
+  /** Current stereo pan applied to a track bus (-1..+1). */
+  getTrackPan(trackId: string): number | undefined {
+    return this.trackNodes.get(trackId)?.pan;
   }
 
   /** Direct access to a track node (for diagnostics and effect inspection in tests). */
@@ -358,11 +381,26 @@ export class AudioEngine {
   /*  Loading, offline scheduling, lifecycle                             */
   /* ------------------------------------------------------------------ */
 
-  /** Decodes every asset referenced by the project (used by tests/offline rendering). */
+  /** Decodes every asset (and prepares WSOLA-stretched buffers) referenced by the project. */
   async preloadAll(): Promise<void> {
     this.ensureContext();
     const ids = new Set(this.clipsList.map((c) => c.assetId));
-    await Promise.allSettled([...ids].map((id) => this.loadAsset(id)));
+    const stretchedJobs = new Map<string, { assetId: string; ratio: number }>();
+    for (const c of this.clipsList) {
+      if (isClipTempoStretched(c) && getClipPreservePitch(c)) {
+        const ratio = getClipTempoRatio(c);
+        stretchedJobs.set(stretchedBufferCacheKey(c.assetId, ratio), {
+          assetId: c.assetId,
+          ratio,
+        });
+      }
+    }
+    await Promise.allSettled([
+      ...[...ids].map((id) => this.loadAsset(id)),
+      ...[...stretchedJobs.values()].map(({ assetId, ratio }) =>
+        this.loadStretchedAsset(assetId, ratio),
+      ),
+    ]);
   }
 
   /**
@@ -510,15 +548,42 @@ export class AudioEngine {
 
   private async preloadWindow(position: number, windowSec: number): Promise<void> {
     const needed = new Set<string>();
+    const stretchedJobs = new Map<string, { assetId: string; ratio: number }>();
     for (const clip of this.clipsList) {
-      if (clip.start <= position + windowSec && computeClipPlayback(clip, position) !== null) needed.add(clip.assetId);
+      if (clip.start <= position + windowSec && computeClipPlayback(clip, position) !== null) {
+        needed.add(clip.assetId);
+        if (isClipTempoStretched(clip) && getClipPreservePitch(clip)) {
+          const ratio = getClipTempoRatio(clip);
+          stretchedJobs.set(stretchedBufferCacheKey(clip.assetId, ratio), {
+            assetId: clip.assetId,
+            ratio,
+          });
+        }
+      }
     }
-    await Promise.allSettled([...needed].map((id) => this.loadAsset(id)));
+    await Promise.allSettled([
+      ...[...needed].map((id) => this.loadAsset(id)),
+      ...[...stretchedJobs.values()].map(({ assetId, ratio }) =>
+        this.loadStretchedAsset(assetId, ratio),
+      ),
+    ]);
   }
 
   private async loadAsset(assetId: string): Promise<AudioBuffer | undefined> {
     try {
       return await this.buffers.load(assetId);
+    } catch (err) {
+      this.handleAssetError(assetId, err as AssetLoadError);
+      return undefined;
+    }
+  }
+
+  private async loadStretchedAsset(
+    assetId: string,
+    tempoRatio: number,
+  ): Promise<AudioBuffer | undefined> {
+    try {
+      return await this.buffers.loadStretched(assetId, tempoRatio);
     } catch (err) {
       this.handleAssetError(assetId, err as AssetLoadError);
       return undefined;
@@ -571,11 +636,12 @@ export class AudioEngine {
       const node = this.trackNodes.get(track.id);
       if (node) {
         node.setGain(gain);
+        node.setPan(track.pan);
         node.setEffects(track.effects);
       } else {
         this.trackNodes.set(
           track.id,
-          new TrackNode(this.ctx, track.id, busDestination, gain, track.effects),
+          new TrackNode(this.ctx, track.id, busDestination, gain, track.effects, track.pan),
         );
       }
     }
@@ -604,6 +670,7 @@ export class AudioEngine {
       masterVolume: this.masterVolume,
       contextState,
       assetErrors: this.assetErrors,
+      isTempoProcessing: this.buffers.isStretching(),
       revision: ++this.revision,
     });
   }

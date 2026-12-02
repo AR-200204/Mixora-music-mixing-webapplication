@@ -1,5 +1,7 @@
 import type { EffectSpec, ProjectClip, ProjectRecord } from '@/types/project';
 import type { ChannelBufferLike } from '@/audio/decoder';
+import { stretchAudioBufferWsolaAsync, stretchedBufferCacheKey } from '@/audio/timeStretch';
+import { getClipPreservePitch, getClipTempoRatio, isClipTempoStretched } from '@/lib/beatGrid';
 import { ClipNode } from '@/audio-engine/ClipNode';
 import { TrackNode } from '@/audio-engine/TrackNode';
 import { EffectChain } from '@/audio-engine/effects/EffectChain';
@@ -219,14 +221,50 @@ export async function renderProjectOffline(
       masterEffectChain.input,
       effectiveGain,
       track.effects,
+      track.pan,
     );
     trackNodes.set(track.id, trackNode);
+  }
+
+  // 2.5. Prepare WSOLA pitch-preserving stretched buffers for any tempo-matched clips
+  // (deduplicated per asset + tempoRatio so playback and offline export match identically)
+  const stretchedBuffers = new Map<string, AudioBuffer>();
+  const uniqueStretchRequests = new Map<string, { assetId: string; ratio: number }>();
+  for (const clip of clips) {
+    if (isClipTempoStretched(clip) && getClipPreservePitch(clip)) {
+      const ratio = getClipTempoRatio(clip);
+      const key = stretchedBufferCacheKey(clip.assetId, ratio);
+      if (!uniqueStretchRequests.has(key)) {
+        uniqueStretchRequests.set(key, { assetId: clip.assetId, ratio });
+      }
+    }
+  }
+
+  let stretchIdx = 0;
+  const stretchTotal = uniqueStretchRequests.size;
+  for (const [key, req] of uniqueStretchRequests.entries()) {
+    throwIfAborted(signal);
+    const baseBuffer = decodedBuffers.get(req.assetId);
+    if (!baseBuffer) continue;
+    options.onProgress?.(
+      'rendering-mix',
+      stretchTotal > 0 ? (stretchIdx / stretchTotal) * 0.2 : 0.05,
+      `Time-stretching audio clip ${stretchIdx + 1} of ${stretchTotal} (${req.ratio.toFixed(2)}×)…`,
+    );
+    const stretched = await stretchAudioBufferWsolaAsync(offlineCtx, baseBuffer, req.ratio, {
+      signal,
+    });
+    stretchedBuffers.set(key, stretched);
+    stretchIdx++;
   }
 
   // 3. Schedule every ClipNode onto its TrackNode at its timeline start position
   const createdVoices: ClipNode[] = [];
   for (const clip of clips) {
-    const buffer = decodedBuffers.get(clip.assetId);
+    const needsWsola = isClipTempoStretched(clip) && getClipPreservePitch(clip);
+    const buffer = needsWsola
+      ? stretchedBuffers.get(stretchedBufferCacheKey(clip.assetId, getClipTempoRatio(clip)))
+      : decodedBuffers.get(clip.assetId);
     const trackNode = trackNodes.get(clip.trackId);
     if (!buffer || !trackNode) continue;
 
@@ -277,5 +315,6 @@ export async function renderProjectOffline(
       /* ignore */
     }
     decodedBuffers.clear();
+    stretchedBuffers.clear();
   }
 }

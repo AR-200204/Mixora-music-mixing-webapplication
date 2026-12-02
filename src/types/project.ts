@@ -7,9 +7,26 @@
 
 export type ProjectAccent = 'violet' | 'blue' | 'cyan' | 'purple' | 'indigo';
 
+export type EditorMode = 'simple' | 'studio';
+
 export type Seconds = number;
 
 export type FadeCurve = 'linear' | 'equalPower' | 'exponential';
+
+export type BeatGridDivision = 'bar' | 'beat' | 'half-beat' | 'quarter-beat';
+
+export interface ProjectBeatGridSettings {
+  /** Project master tempo in beats per minute (40–240). */
+  bpm: number;
+  /** Time signature numerator (beats per bar, default 4). */
+  beatsPerBar: number;
+  /** Whether the visual beat grid is displayed on the Studio timeline. */
+  showGrid: boolean;
+  /** Whether clip placement, dragging, and trimming snap to the beat grid. */
+  snapEnabled: boolean;
+  /** Active beat grid snapping resolution. */
+  snapDivision: BeatGridDivision;
+}
 
 export interface FadeSpec {
   duration: Seconds;
@@ -55,6 +72,12 @@ export interface ProjectClip {
   gain: number;
   fadeIn: FadeSpec;
   fadeOut: FadeSpec;
+  /** Tempo playback ratio relative to original audio speed (default 1.0, safe range 0.75–1.25). */
+  tempoRatio?: number;
+  /** When true, clip tempoRatio tracks project BPM / asset effective BPM. */
+  syncToProjectBpm?: boolean;
+  /** When true (default), preserves musical pitch via WSOLA; when false, uses classic Varispeed. */
+  preservePitch?: boolean;
 }
 
 /**
@@ -94,6 +117,14 @@ export interface AudioAssetRecord {
   fingerprint: string;
   /** Downsampled real waveform peak amplitudes (normalized 0..1) extracted from decoded PCM. */
   peaks: number[];
+  /** Automatically detected BPM (null if detection was inconclusive, e.g. silence or ambient pad). */
+  detectedBpm?: number | null;
+  /** Normalized BPM detection confidence score in [0, 1]. */
+  bpmConfidence?: number;
+  /** User-corrected manual BPM override (takes priority over detectedBpm when set). */
+  manualBpm?: number | null;
+  /** Estimated timestamp (seconds) of the first strong beat in the source audio file. */
+  firstBeatOffsetSec?: number;
   /** Original uploaded audio file Blob stored in IndexedDB. */
   blob?: Blob;
 }
@@ -112,6 +143,8 @@ export interface ProjectRecord {
   sampleRate: 44100 | 48000;
   accent: ProjectAccent;
   waveSeed: number;
+  /** Active editing mode persisted per project (`'simple'` or `'studio'`). */
+  editorMode: EditorMode;
   tracks: ProjectTrack[];
   clips: Record<string, ProjectClip>;
   master: {
@@ -121,6 +154,8 @@ export interface ProjectRecord {
   simple: {
     mainTrackId: string;
   };
+  /** Project-level BPM, time signature, visual beat grid, and snapping settings (M8.2). */
+  beatGrid?: ProjectBeatGridSettings;
 }
 
 /**
@@ -147,6 +182,7 @@ export interface ProjectSummary {
 export interface NewProjectInput {
   name: string;
   accent?: ProjectAccent;
+  editorMode?: EditorMode;
 }
 
 export type SaveStatusState = 'idle' | 'saving' | 'saved' | 'error';

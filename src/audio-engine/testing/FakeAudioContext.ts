@@ -176,6 +176,15 @@ export class FakeConvolverNode extends FakeAudioNode {
   }
 }
 
+export class FakeStereoPannerNode extends FakeAudioNode {
+  readonly pan: FakeAudioParam;
+
+  constructor(ctx: FakeAudioContext) {
+    super(ctx, 'stereoPanner');
+    this.pan = new FakeAudioParam(ctx, 0);
+  }
+}
+
 export class FakeAudioBuffer {
   readonly length: number;
   private readonly channelsData: Float32Array[];
@@ -208,6 +217,7 @@ export class FakeAudioBuffer {
 
 export class FakeBufferSourceNode extends FakeAudioNode {
   buffer: FakeAudioBuffer | null = null;
+  readonly playbackRate: FakeAudioParam;
   onended: (() => void) | null = null;
   startArgs: { when: number; offset: number; duration: number } | null = null;
   stopTime: number | null = null;
@@ -215,6 +225,7 @@ export class FakeBufferSourceNode extends FakeAudioNode {
 
   constructor(ctx: FakeAudioContext) {
     super(ctx, 'bufferSource');
+    this.playbackRate = new FakeAudioParam(ctx, 1);
     ctx.sources.push(this);
   }
 
@@ -231,7 +242,8 @@ export class FakeBufferSourceNode extends FakeAudioNode {
   /** Time at which this source stops producing sound. */
   get endTime(): number {
     if (!this.startArgs) return Infinity;
-    const natural = this.startArgs.when + this.startArgs.duration;
+    const rate = Math.max(0.01, this.playbackRate.value);
+    const natural = this.startArgs.when + this.startArgs.duration / rate;
     return this.stopTime === null ? natural : Math.min(natural, Math.max(this.stopTime, 0));
   }
 
@@ -255,6 +267,7 @@ export class FakeAudioContext {
   readonly biquadFilters: FakeBiquadFilterNode[] = [];
   readonly delays: FakeDelayNode[] = [];
   readonly convolvers: FakeConvolverNode[] = [];
+  readonly panners: FakeStereoPannerNode[] = [];
   decodeCalls = 0;
 
   createGain() {
@@ -286,6 +299,12 @@ export class FakeAudioContext {
   createConvolver() {
     const node = new FakeConvolverNode(this);
     this.convolvers.push(node);
+    return node;
+  }
+
+  createStereoPanner() {
+    const node = new FakeStereoPannerNode(this);
+    this.panners.push(node);
     return node;
   }
 

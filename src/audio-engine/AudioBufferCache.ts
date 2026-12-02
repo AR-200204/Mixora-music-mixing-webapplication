@@ -1,4 +1,10 @@
 import type { AssetBlobLoader } from './types';
+import {
+  baseAssetIdFromCacheKey,
+  stretchAudioBufferWsolaAsync,
+  stretchedBufferCacheKey,
+} from '@/audio/timeStretch';
+import { clampTempoRatio } from '@/lib/beatGrid';
 
 /** Default decoded-audio memory budget (~700 MB of 32-bit float PCM). */
 export const DEFAULT_MAX_CACHE_BYTES = 700 * 1024 * 1024;
@@ -25,6 +31,8 @@ interface CacheEntry {
 export interface BufferCacheOptions {
   loadBlob: AssetBlobLoader;
   maxBytes?: number;
+  /** Optional hook notified whenever background WSOLA stretching starts or finishes. */
+  onStretchingChange?: (isStretching: boolean) => void;
 }
 
 /** Approximate memory used by a decoded buffer (Float32 per sample per channel). */
@@ -44,18 +52,22 @@ export function estimateBufferBytes(buffer: Pick<AudioBuffer, 'length' | 'number
 export class AudioBufferCache {
   private readonly loadBlob: AssetBlobLoader;
   private readonly maxBytes: number;
+  private readonly onStretchingChange?: (isStretching: boolean) => void;
   private context: BaseAudioContext | null = null;
   private readonly entries = new Map<string, CacheEntry>();
   private readonly inflight = new Map<string, Promise<AudioBuffer>>();
+  private readonly inflightStretchKeys = new Set<string>();
   private readonly failures = new Map<string, AssetLoadError>();
   private pinned = new Set<string>();
   private generation = 0;
   private useCounter = 0;
   decodeCount = 0;
+  stretchCount = 0;
 
   constructor(options: BufferCacheOptions) {
     this.loadBlob = options.loadBlob;
     this.maxBytes = options.maxBytes ?? DEFAULT_MAX_CACHE_BYTES;
+    this.onStretchingChange = options.onStretchingChange;
   }
 
   setContext(context: BaseAudioContext | null): void {
@@ -79,6 +91,66 @@ export class AudioBufferCache {
 
   isLoading(assetId: string): boolean {
     return this.inflight.has(assetId);
+  }
+
+  isStretching(): boolean {
+    return this.inflightStretchKeys.size > 0;
+  }
+
+  /** Returns a cached WSOLA-stretched buffer for `(assetId, tempoRatio)` if ready. */
+  getStretched(assetId: string, tempoRatio: number): AudioBuffer | undefined {
+    const ratio = clampTempoRatio(tempoRatio);
+    if (Math.abs(ratio - 1) < 1e-4) return this.get(assetId);
+    return this.get(stretchedBufferCacheKey(assetId, ratio));
+  }
+
+  /**
+   * Loads the base audio buffer and produces (or returns cached) a WSOLA
+   * pitch-preserving time-stretched AudioBuffer. Counted inside `maxBytes`.
+   */
+  loadStretched(assetId: string, tempoRatio: number): Promise<AudioBuffer> {
+    const ratio = clampTempoRatio(tempoRatio);
+    if (Math.abs(ratio - 1) < 1e-4) return this.load(assetId);
+
+    const key = stretchedBufferCacheKey(assetId, ratio);
+    const cached = this.get(key);
+    if (cached) return Promise.resolve(cached);
+    const failure = this.failures.get(assetId);
+    if (failure) return Promise.reject(failure);
+    const existing = this.inflight.get(key);
+    if (existing) return existing;
+
+    const generation = this.generation;
+    const wasStretching = this.inflightStretchKeys.size > 0;
+    this.inflightStretchKeys.add(key);
+    if (!wasStretching) this.onStretchingChange?.(true);
+
+    const promise = this.load(assetId)
+      .then(async (baseBuffer) => {
+        const ctx = this.context;
+        if (!ctx) {
+          throw new AssetLoadError(assetId, 'NO_CONTEXT', 'Audio engine is not initialised.');
+        }
+        this.stretchCount++;
+        const stretched = await stretchAudioBufferWsolaAsync(ctx, baseBuffer, ratio);
+        if (generation === this.generation) {
+          this.entries.set(key, {
+            buffer: stretched,
+            bytes: estimateBufferBytes(stretched),
+            lastUsed: ++this.useCounter,
+          });
+          this.enforceBudget(key);
+        }
+        return stretched;
+      })
+      .finally(() => {
+        if (this.inflight.get(key) === promise) this.inflight.delete(key);
+        this.inflightStretchKeys.delete(key);
+        if (this.inflightStretchKeys.size === 0) this.onStretchingChange?.(false);
+      });
+
+    this.inflight.set(key, promise);
+    return promise;
   }
 
   getFailure(assetId: string): AssetLoadError | undefined {
@@ -136,11 +208,16 @@ export class AudioBufferCache {
   }
 
   /**
-   * Declares which assets the current project references. Unreferenced
-   * buffers are released immediately to free memory.
+   * Declares which assets (and stretched buffer keys) the current project
+   * references. Unreferenced raw and stretched buffers are released immediately.
    */
-  setReferencedAssets(assetIds: Iterable<string>): void {
-    this.pinned = new Set(assetIds);
+  setReferencedAssets(assetOrStretchKeys: Iterable<string>): void {
+    const nextPinned = new Set<string>();
+    for (const key of assetOrStretchKeys) {
+      nextPinned.add(key);
+      nextPinned.add(baseAssetIdFromCacheKey(key));
+    }
+    this.pinned = nextPinned;
     for (const id of [...this.entries.keys()]) {
       if (!this.pinned.has(id)) this.entries.delete(id);
     }
@@ -150,7 +227,11 @@ export class AudioBufferCache {
   }
 
   delete(assetId: string): void {
-    this.entries.delete(assetId);
+    for (const key of [...this.entries.keys()]) {
+      if (key === assetId || baseAssetIdFromCacheKey(key) === assetId) {
+        this.entries.delete(key);
+      }
+    }
     this.failures.delete(assetId);
   }
 
@@ -158,6 +239,9 @@ export class AudioBufferCache {
     this.generation++;
     this.entries.clear();
     this.inflight.clear();
+    const hadStretching = this.inflightStretchKeys.size > 0;
+    this.inflightStretchKeys.clear();
+    if (hadStretching) this.onStretchingChange?.(false);
     this.failures.clear();
   }
 

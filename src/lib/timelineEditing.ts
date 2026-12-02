@@ -1,4 +1,13 @@
 import { createId } from '@/lib/id';
+import { getEffectiveAssetBpm } from '@/audio/bpmDetector';
+import {
+  adoptProjectBpmIfEmpty,
+  clampTempoRatio,
+  computeAlignedClipStart,
+  getClipPreservePitch,
+  getClipTempoRatio,
+  getProjectBeatGrid,
+} from '@/lib/beatGrid';
 import type {
   AudioAssetRecord,
   FadeCurve,
@@ -20,15 +29,18 @@ export function roundTimeSec(sec: number): number {
 }
 
 /**
- * Returns the source start (`offset`) and source end (`offset + duration`) in seconds
- * within the original audio asset.
+ * Returns the source start (`offset`) and source end (`offset + duration * tempoRatio`)
+ * in seconds within the original audio asset.
  */
-export function getClipSourceBounds(clip: Pick<ProjectClip, 'offset' | 'duration'>): {
+export function getClipSourceBounds(
+  clip: Pick<ProjectClip, 'offset' | 'duration' | 'tempoRatio'>,
+): {
   sourceStart: number;
   sourceEnd: number;
 } {
+  const ratio = getClipTempoRatio(clip);
   const sourceStart = roundTimeSec(clip.offset);
-  const sourceEnd = roundTimeSec(clip.offset + clip.duration);
+  const sourceEnd = roundTimeSec(clip.offset + clip.duration * ratio);
   return { sourceStart, sourceEnd };
 }
 
@@ -81,12 +93,19 @@ export interface AddClipOptions {
 export function addClipFromAsset(
   project: ProjectRecord,
   trackId: string,
-  asset: Pick<AudioAssetRecord, 'id' | 'fileName' | 'durationSec'>,
+  asset: Pick<
+    AudioAssetRecord,
+    'id' | 'fileName' | 'durationSec' | 'detectedBpm' | 'manualBpm'
+  >,
   options?: AddClipOptions,
 ): { project: ProjectRecord; clip: ProjectClip } {
   if (!project.tracks.some((t) => t.id === trackId)) {
     throw new Error(`Track "${trackId}" does not exist in project.`);
   }
+
+  // M8.2: Automatically adopt the first song's detected/manual BPM as the project BPM
+  // when adding the first clip to an empty project. The first song stays at 1.0× speed.
+  const { project: projectWithBpm } = adoptProjectBpmIfEmpty(project, asset);
 
   const assetDur = Math.max(MIN_CLIP_DURATION_SEC, roundTimeSec(asset.durationSec));
   const timelineStart = roundTimeSec(Math.max(0, options?.timelineStart ?? 0));
@@ -117,14 +136,17 @@ export function addClipFromAsset(
     gain,
     fadeIn,
     fadeOut,
+    tempoRatio: 1,
+    syncToProjectBpm: false,
+    preservePitch: true,
   };
 
   return {
     clip,
     project: {
-      ...project,
+      ...projectWithBpm,
       clips: {
-        ...project.clips,
+        ...projectWithBpm.clips,
         [clip.id]: clip,
       },
     },
@@ -186,21 +208,25 @@ export function trimClipLeftInProject(
   const clip = project.clips[clipId];
   if (!clip) return project;
 
+  const ratio = getClipTempoRatio(clip);
   const rightTimelineEdge = clip.start + clip.duration;
-  const sourceEnd = clip.offset + clip.duration;
+  const sourceEnd = clip.offset + clip.duration * ratio;
 
-  // Moving left edge left by `delta` reduces `offset` by `delta` and `start` by `delta`.
-  // Moving left edge cannot push `offset` below 0 or `start` below 0.
-  const minAllowedDelta = -Math.min(clip.offset, clip.start);
+  // Moving left edge by timeline `delta` shifts `offset` by `delta * ratio` and `start` by `delta`.
+  // Cannot push `offset` below 0 or `start` below 0.
+  const minAllowedDelta = -Math.min(clip.offset / ratio, clip.start);
   const maxAllowedDelta = Math.max(0, clip.duration - minDurationSec);
 
   const requestedDelta = newTimelineStart - clip.start;
   const clampedDelta = Math.max(minAllowedDelta, Math.min(maxAllowedDelta, requestedDelta));
 
   const nextStart = roundTimeSec(clip.start + clampedDelta);
-  const nextOffset = roundTimeSec(clip.offset + clampedDelta);
+  const nextOffset = roundTimeSec(Math.max(0, clip.offset + clampedDelta * ratio));
   const nextDuration = roundTimeSec(
-    Math.max(minDurationSec, Math.min(rightTimelineEdge - nextStart, sourceEnd - nextOffset)),
+    Math.max(
+      minDurationSec,
+      Math.min(rightTimelineEdge - nextStart, Math.max(0, sourceEnd - nextOffset) / ratio),
+    ),
   );
 
   if (nextStart === clip.start && nextOffset === clip.offset && nextDuration === clip.duration) {
@@ -231,7 +257,7 @@ export function trimClipLeftInProject(
  * Invariants preserved:
  * - `clip.start` and `clip.offset` (`sourceStart`) stay fixed.
  * - `duration >= MIN_CLIP_DURATION_SEC`
- * - `sourceEnd = clip.offset + duration <= assetDurationSec`
+ * - `sourceEnd = clip.offset + duration * tempoRatio <= assetDurationSec`
  */
 export function trimClipRightInProject(
   project: ProjectRecord,
@@ -243,12 +269,12 @@ export function trimClipRightInProject(
   const clip = project.clips[clipId];
   if (!clip) return project;
 
-  const maxDurationFromAsset = Math.max(
-    minDurationSec,
+  const ratio = getClipTempoRatio(clip);
+  const remainingSource =
     (Number.isFinite(assetDurationSec) && assetDurationSec > 0
       ? assetDurationSec
-      : clip.offset + clip.duration) - clip.offset,
-  );
+      : clip.offset + clip.duration * ratio) - clip.offset;
+  const maxDurationFromAsset = Math.max(minDurationSec, remainingSource / ratio);
   const nextDuration = roundTimeSec(
     Math.max(minDurationSec, Math.min(maxDurationFromAsset, newDurationSec)),
   );
@@ -342,12 +368,13 @@ export function splitClipAtPlayhead(
     fadeOut: leftFades.fadeOut,
   };
 
+  const ratio = getClipTempoRatio(clip);
   const rightClipId = options?.rightClipId ?? createId('clp');
   const rightClip: ProjectClip = {
     ...clip,
     id: rightClipId,
     start: splitPoint,
-    offset: roundTimeSec(clip.offset + leftDuration),
+    offset: roundTimeSec(clip.offset + leftDuration * ratio),
     duration: rightDuration,
     fadeIn: rightFades.fadeIn,
     fadeOut: rightFades.fadeOut,
@@ -408,10 +435,11 @@ export function validateAndUpdateClipProperties(
   assetDurationSec: number,
   minDurationSec: number = MIN_CLIP_DURATION_SEC,
 ): ClipPropertyValidationResult {
+  const ratio = getClipTempoRatio(clip);
   const maxSource =
     Number.isFinite(assetDurationSec) && assetDurationSec > 0
       ? roundTimeSec(assetDurationSec)
-      : roundTimeSec(clip.offset + clip.duration);
+      : roundTimeSec(clip.offset + clip.duration * ratio);
 
   const name = patch.name !== undefined ? patch.name.trim() : clip.name;
   if (name.length === 0) {
@@ -445,7 +473,7 @@ export function validateAndUpdateClipProperties(
       error: 'Source start must be less than source end.',
     };
   }
-  const duration = roundTimeSec(sourceEnd - sourceStart);
+  const duration = roundTimeSec((sourceEnd - sourceStart) / ratio);
   if (duration < minDurationSec - 1e-6) {
     return {
       valid: false,
@@ -686,4 +714,141 @@ export function sliceWaveformPeaksForClip(
   const endIndex = Math.max(startIndex + 1, Math.ceil(endRatio * peaks.length));
   const sliced = peaks.slice(startIndex, endIndex);
   return sliced.length > 0 ? sliced : [peaks[Math.min(startIndex, peaks.length - 1)] ?? 0.25];
+}
+
+/**
+ * Aligns a clip's first audible musical beat (using `asset.firstBeatOffsetSec`)
+ * to the nearest project beat-grid line.
+ */
+export function alignClipToBeatInProject(
+  project: ProjectRecord,
+  clipId: string,
+  asset: Pick<AudioAssetRecord, 'detectedBpm' | 'manualBpm' | 'firstBeatOffsetSec'> | undefined,
+): ProjectRecord {
+  const clip = project.clips[clipId];
+  if (!clip) return project;
+  const settings = getProjectBeatGrid(project);
+  const alignedStart = computeAlignedClipStart(clip, asset, settings);
+  if (Math.abs(alignedStart - clip.start) < 1e-4) return project;
+  return moveClipInProject(project, clipId, { start: alignedStart });
+}
+
+export interface ClipTempoPatch {
+  tempoRatio?: number;
+  syncToProjectBpm?: boolean;
+  preservePitch?: boolean;
+}
+
+/**
+ * Updates a clip's tempo-matching settings (`tempoRatio`, `syncToProjectBpm`,
+ * `preservePitch`), preserving the exact trimmed source region `[offset, sourceEnd]`
+ * while recomputing the clip's timeline `duration = sourceSpan / nextRatio` and
+ * clamping fades safely.
+ */
+export function updateClipTempoInProject(
+  project: ProjectRecord,
+  clipId: string,
+  patch: ClipTempoPatch,
+  asset: Pick<AudioAssetRecord, 'durationSec' | 'detectedBpm' | 'manualBpm'> | undefined,
+): ProjectRecord {
+  const clip = project.clips[clipId];
+  if (!clip) return project;
+
+  const oldRatio = getClipTempoRatio(clip);
+  const projectBpm = getProjectBeatGrid(project).bpm;
+  const assetBpm = asset ? getEffectiveAssetBpm(asset) : null;
+
+  const nextSync =
+    patch.syncToProjectBpm !== undefined
+      ? patch.syncToProjectBpm
+      : Boolean(clip.syncToProjectBpm);
+
+  let nextRatio = oldRatio;
+  if (patch.syncToProjectBpm === true) {
+    nextRatio = assetBpm ? clampTempoRatio(projectBpm / assetBpm) : oldRatio;
+  } else if (patch.tempoRatio !== undefined) {
+    nextRatio = clampTempoRatio(patch.tempoRatio);
+  } else if (patch.syncToProjectBpm === false) {
+    // Disabling sync returns to original 1.0x tempo unless a manual ratio was provided
+    nextRatio = 1;
+  }
+
+  const nextPreservePitch =
+    patch.preservePitch !== undefined ? patch.preservePitch : getClipPreservePitch(clip);
+
+  // Preserve the exact source audio span `[clip.offset, sourceEnd]`
+  const oldSourceSpan = clip.duration * oldRatio;
+  const maxSourceSpan = asset
+    ? Math.max(MIN_CLIP_DURATION_SEC, asset.durationSec - clip.offset)
+    : oldSourceSpan;
+  const sourceSpan = Math.min(maxSourceSpan, Math.max(MIN_CLIP_DURATION_SEC * nextRatio, oldSourceSpan));
+  const nextDuration = roundTimeSec(Math.max(MIN_CLIP_DURATION_SEC, sourceSpan / nextRatio));
+
+  const { fadeIn, fadeOut } = clampFadesToDuration(clip.fadeIn, clip.fadeOut, nextDuration);
+
+  const updatedClip: ProjectClip = {
+    ...clip,
+    tempoRatio: nextRatio,
+    syncToProjectBpm: nextSync,
+    preservePitch: nextPreservePitch,
+    duration: nextDuration,
+    fadeIn,
+    fadeOut,
+  };
+
+  return {
+    ...project,
+    clips: {
+      ...project.clips,
+      [clipId]: updatedClip,
+    },
+  };
+}
+
+/**
+ * Updates `project.beatGrid` and automatically recalculates `tempoRatio` and
+ * `duration` for every clip that has `syncToProjectBpm === true`.
+ */
+export function updateProjectBeatGridInProject(
+  project: ProjectRecord,
+  patch: Partial<NonNullable<ProjectRecord['beatGrid']>>,
+  assetsById: ReadonlyMap<
+    string,
+    Pick<AudioAssetRecord, 'durationSec' | 'detectedBpm' | 'manualBpm'>
+  >,
+): ProjectRecord {
+  const current = getProjectBeatGrid(project);
+  const nextGrid = {
+    ...current,
+    ...patch,
+    bpm:
+      patch.bpm !== undefined && Number.isFinite(patch.bpm)
+        ? Math.max(40, Math.min(240, Math.round(patch.bpm * 10) / 10))
+        : current.bpm,
+    beatsPerBar:
+      patch.beatsPerBar !== undefined && Number.isFinite(patch.beatsPerBar)
+        ? Math.max(2, Math.min(12, Math.round(patch.beatsPerBar)))
+        : current.beatsPerBar,
+  };
+
+  let nextProject: ProjectRecord = {
+    ...project,
+    beatGrid: nextGrid,
+  };
+
+  // If BPM changed, re-sync all clips with `syncToProjectBpm === true`
+  if (Math.abs(nextGrid.bpm - current.bpm) > 1e-4) {
+    for (const clip of Object.values(nextProject.clips)) {
+      if (!clip.syncToProjectBpm) continue;
+      const asset = assetsById.get(clip.assetId);
+      nextProject = updateClipTempoInProject(
+        nextProject,
+        clip.id,
+        { syncToProjectBpm: true },
+        asset,
+      );
+    }
+  }
+
+  return nextProject;
 }
